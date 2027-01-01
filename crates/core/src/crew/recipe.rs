@@ -1,8 +1,7 @@
 //! `powercrew.toml` of a project: what can be run, where, and what has to be fine before something lands.
-#![expect(clippy::todo, unused_variables, reason = "patterns, arguments and checks are still to be written")]
 
-use std::collections::BTreeMap;
-use std::ops::Range;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Range, RangeInclusive};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,7 +83,8 @@ pub enum Editor {
 pub struct Step {
     /// What it is, in a few words, for the agent and for the owner.
     pub says: String,
-    /// The program and its arguments. See `fill`.
+    /// The program and its arguments. See `fill`. A program of the project that knows its tests writes `tests.json` in
+    /// `{out}`, and when only some of them have to run, the variable `POWERCREW_TESTS` names a file with one on each line.
     pub run: Vec<String>,
     /// The tests of Unity of this mode.
     pub tests: Option<Mode>,
@@ -135,7 +135,8 @@ pub struct Made {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tests {
-    /// A program that prints the names of the tests for a change, one per line. Without it, all run.
+    /// A program that prints the names of the tests for a change, one per line. Without it, all run, and also when it
+    /// fails or names none.
     pub choose: Vec<String>,
     /// Categories that never run.
     pub skip: Vec<String>,
@@ -207,9 +208,85 @@ pub enum Refused {
     Letters(String),
 }
 
+/// The `{words}` that Powercrew fills. An argument cannot have one of these names.
+const OWN: [&str; 4] = ["out", "request", "from", "to"];
+
 /// The words of a command with their `{words}` filled in. A value fills a part of one word and never makes a new one.
 pub fn fill(words: &[String], patterns: &BTreeMap<String, String>, values: &Values) -> Result<Vec<String>, Refused> {
-    todo!()
+    for (name, value) in &values.args {
+        let pattern = patterns.get(name).ok_or_else(|| Refused::Unknown(name.clone()))?;
+        if !letters(pattern).is_some_and(|letters| fits_letters(&letters, value)) {
+            return Err(Refused::Letters(name.clone()));
+        }
+    }
+    let value = |name: &str| {
+        let value = values.own.get(name).or_else(|| values.args.get(name));
+        value.cloned().ok_or_else(|| Refused::Missing(name.to_owned()))
+    };
+    words.iter().map(|word| fill_word(word, value)).collect()
+}
+
+/// Braces around anything else than a name, as in `{0}`, are text.
+fn fill_word<E>(word: &str, mut value: impl FnMut(&str) -> Result<String, E>) -> Result<String, E> {
+    let (mut filled, mut rest) = (String::new(), word);
+    while let Some((before, after)) = rest.split_once('{') {
+        filled.push_str(before);
+        match after.split_once('}').filter(|(name, _)| is_name(name)) {
+            Some((name, left)) => {
+                filled.push_str(&value(name)?);
+                rest = left;
+            }
+            None => {
+                filled.push('{');
+                rest = after;
+            }
+        }
+    }
+    filled.push_str(rest);
+    Ok(filled)
+}
+
+fn is_name(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_alphabetic())
+        && text.chars().all(|letter| letter.is_ascii_alphanumeric() || "_-".contains(letter))
+}
+
+/// The names that have to be filled in these words.
+fn names(words: &[String]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for word in words {
+        let _ = fill_word::<()>(word, |name| {
+            names.insert(name.to_owned());
+            Ok(String::new())
+        });
+    }
+    names
+}
+
+/// What a pattern such as `[a-z_]+` allows. A `-` at the beginning or at the end is itself.
+fn letters(pattern: &str) -> Option<Vec<RangeInclusive<char>>> {
+    let class: Vec<char> = pattern.strip_prefix('[')?.strip_suffix("]+")?.chars().collect();
+    if class.is_empty() || class[0] == '^' || class.iter().any(|letter| "[]\\".contains(*letter)) {
+        return None;
+    }
+    let (mut ranges, mut rest) = (Vec::new(), &class[..]);
+    while let [first, others @ ..] = rest {
+        let (last, left) = match others {
+            ['-', last, left @ ..] => (last, left),
+            _ => (first, others),
+        };
+        if last < first {
+            return None;
+        }
+        ranges.push(*first..=*last);
+        rest = left;
+    }
+    Some(ranges)
+}
+
+fn fits_letters(letters: &[RangeInclusive<char>], value: &str) -> bool {
+    let is_allowed = |letter: char| !letter.is_control() && letters.iter().any(|range| range.contains(&letter));
+    !value.is_empty() && !value.starts_with('-') && value.chars().all(is_allowed)
 }
 
 /// Whether a path of the project fits a pattern. `*` is any part of one name, `**` any number of folders, and a pattern
@@ -238,10 +315,55 @@ fn fits(pattern: &str, name: &str) -> bool {
 }
 
 impl Recipe {
-    /// What the parser cannot see: every step and place that is named exists, each step has one thing to run, and all
-    /// patterns can be used.
+    /// What the parser cannot see: every step and place that is named exists, each step has one thing to run, all
+    /// patterns can be used, and no place has the folder of something else.
     pub fn check(&self) -> Result<(), Mistake> {
-        todo!()
+        self.wrong().map_or(Ok(()), |what| Err(Mistake { at: None, what }))
+    }
+
+    fn wrong(&self) -> Option<Wrong> {
+        if self.version != 1 {
+            return Some(Wrong::Version(self.version));
+        }
+        if let Some(name) = self.places.keys().find(|name| !can_be_a_folder(name)) {
+            return Some(Wrong::NoPlace(name.clone()));
+        }
+        if let Some(wrong) = self.steps.iter().find_map(|(name, step)| self.wrong_step(name, step)) {
+            return Some(wrong);
+        }
+        let named = [&self.request.checks, &self.land.checks, &self.land.after].into_iter().flatten();
+        let named = named.chain(self.made.values().map(|made| &made.by)).chain(&self.project.play);
+        // Nobody gives arguments to these.
+        let wrong = |name: &String| match self.steps.get(name) {
+            None => Some(Wrong::NoStep(name.clone())),
+            Some(step) => nobody_fills(&step.run),
+        };
+        named.into_iter().find_map(wrong).or_else(|| nobody_fills(&self.tests.choose))
+    }
+
+    fn wrong_step(&self, name: &str, step: &Step) -> Option<Wrong> {
+        let place = match &step.place {
+            Some(place) => match self.places.get(place) {
+                None => return Some(Wrong::NoPlace(place.clone())),
+                found => found,
+            },
+            None => None,
+        };
+        if step.run.is_empty() != step.tests.is_some() || step.run.first().is_some_and(String::is_empty) {
+            return Some(Wrong::NothingToRun(name.to_owned()));
+        }
+        if step.tests.is_some() && !place.is_some_and(|place| place.unity) {
+            return Some(Wrong::NotInUnity(name.to_owned()));
+        }
+        let used = if step.tests.is_some() { BTreeSet::from(["only".to_owned()]) } else { names(&step.run) };
+        let is_wrong = |(name, pattern): &(&String, &String)| {
+            OWN.contains(&name.as_str()) || !used.contains(*name) || letters(pattern).is_none()
+        };
+        if let Some((argument, _)) = step.args.iter().find(is_wrong) {
+            return Some(Wrong::Argument(argument.clone()));
+        }
+        let is_filled = |name: &String| OWN.contains(&name.as_str()) || step.args.contains_key(name);
+        names(&step.run).into_iter().find(|name| !is_filled(name)).map(Wrong::Argument)
     }
 
     /// Those of the steps in `list` that count for a change, in their order.
@@ -267,6 +389,21 @@ impl Recipe {
         let stale = self.made.values().filter(|made| changed(made, ours) && changed(made, theirs));
         stale.map(|made| made.by.clone()).collect()
     }
+}
+
+/// A `{word}` that Powercrew does not fill by itself.
+fn nobody_fills(words: &[String]) -> Option<Wrong> {
+    names(words).into_iter().find(|name| !OWN.contains(&name.as_str())).map(Wrong::Argument)
+}
+
+/// A place is a folder next to those of the requests, `r12`, and to `sum` and `chat`, and must never be one of them. The
+/// disk of a Mac does not tell capital letters apart.
+fn can_be_a_folder(place: &str) -> bool {
+    let is_a_request = place.strip_prefix('r').is_some_and(|rest| rest.chars().all(|letter| letter.is_ascii_digit()));
+    !place.is_empty()
+        && place.chars().all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || "_-".contains(letter))
+        && !is_a_request
+        && !["sum", "chat"].contains(&place)
 }
 
 fn touches(patterns: &[String], changed: &[Change]) -> bool {
@@ -313,5 +450,88 @@ mod tests {
         let one = guard(&[change("tools/a", "1"), change("a.rs", "1")]);
         assert!(one.is_some() && one == guard(&[change("tools/a", "1"), change("a.rs", "2")]));
         assert_ne!(one, guard(&[change("tools/a", "2")]));
+    }
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
+    }
+
+    #[test]
+    fn a_value_fills_a_part_of_one_word_and_nothing_else() {
+        let values = Values { own: map(&[("out", "/a folder/{name}")]), args: map(&[("name", "sail{out}")]) };
+        let filled = fill(&words("bake --to={out} {name}.png {0} {} {"), &map(&[("name", "[a-z{}]+")]), &values);
+        assert_eq!(filled.unwrap(), ["bake", "--to=/a folder/{name}", "sail{out}.png", "{0}", "{}", "{"]);
+    }
+
+    #[test]
+    fn an_agent_gives_only_what_the_step_allows() {
+        let patterns = map(&[("name", "[a-zA-Z0-9_. -]+"), ("odd", "[\n-~]+")]);
+        let give = |args: &[(&str, &str)]| {
+            fill(&words("test {name}"), &patterns, &Values { own: BTreeMap::new(), args: map(args) })
+        };
+        assert_eq!(give(&[("name", "a b.C-9")]).unwrap(), ["test", "a b.C-9"]);
+        for wrong in ["", "-rf", "--all", "a/b", "a\n", "ã", "$x"] {
+            assert_eq!(give(&[("name", wrong)]), Err(Refused::Letters("name".into())), "{wrong:?}");
+        }
+        assert_eq!(give(&[("name", "a"), ("odd", "a\nb")]), Err(Refused::Letters("odd".into())));
+        assert_eq!(give(&[("name", "a"), ("names", "b")]), Err(Refused::Unknown("names".into())));
+        assert_eq!(give(&[]), Err(Refused::Missing("name".into())));
+    }
+
+    #[test]
+    fn a_pattern_is_one_class_of_letters_and_a_plus() {
+        for right in ["[a]+", "[a-z]+", "[-a]+", "[a-]+", "[a-zA-Z0-9_.]+"] {
+            assert!(letters(right).is_some(), "{right}");
+        }
+        for wrong in ["", "a", "[a-z]", "[a-z]*", "[]+", "[^a]+", "[z-a]+", "[a]+[b]+", "[\\d]+", "([a])+", ".+"] {
+            assert!(letters(wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_mistake_that_the_parser_cannot_see_is_found() {
+        const GOOD: &str = "[places.unity]\nunity = true\n[places.art]\n\
+            [steps.a]\nrun = [\"a\", \"{out}\"]\n[steps.b]\nrun = [\"b\", \"{x}\"]\nargs = { x = \"[a-z]+\" }\n\
+            [steps.t]\ntests = \"PlayMode\"\nplace = \"unity\"\nargs = { only = \"[a-z]+\" }\n";
+        let check = |version: u32, head: &str, more: &str| {
+            let text = format!("version = {version}\n[project]\nname = \"x\"\n{head}\n{GOOD}{more}");
+            parse(&text).unwrap_or_else(|mistake| panic!("{mistake:?}\n{text}")).check().map_err(|mistake| mistake.what)
+        };
+        assert_eq!(check(1, "play = \"a\"", "[request]\nchecks = [\"a\", \"t\"]"), Ok(()));
+        assert_eq!(check(2, "", ""), Err(Wrong::Version(2)));
+        let step = |text: &str| check(1, "", &format!("[steps.new]\n{text}"));
+        let (no_step, no_place) = (Wrong::NoStep("z".into()), Wrong::NoPlace("z".into()));
+        let (nothing, argument) = (Wrong::NothingToRun("new".into()), |name: &str| Wrong::Argument(name.into()));
+        for (found, wrong) in [
+            (check(1, "play = \"z\"", ""), no_step.clone()),
+            (check(1, "", "[request]\nchecks = [\"z\"]"), no_step.clone()),
+            (check(1, "", "[land]\nchecks = [\"z\"]"), no_step.clone()),
+            (check(1, "", "[land]\nafter = [\"z\"]"), no_step.clone()),
+            (check(1, "", "[made.m]\nfiles = []\nfrom = []\nby = \"z\""), no_step),
+            (step("run = [\"a\"]\nplace = \"z\""), no_place),
+            (step(""), nothing.clone()),
+            (step("run = [\"\"]"), nothing.clone()),
+            (step("run = [\"a\"]\ntests = \"EditMode\"\nplace = \"unity\""), nothing),
+            (step("tests = \"EditMode\""), Wrong::NotInUnity("new".into())),
+            (step("tests = \"EditMode\"\nplace = \"art\""), Wrong::NotInUnity("new".into())),
+            (step("run = [\"a\", \"{x}\"]"), argument("x")),
+            (step("run = [\"a\", \"{x}\"]\nargs = { x = \".*\" }"), argument("x")),
+            (step("run = [\"a\"]\nargs = { x = \"[a-z]+\" }"), argument("x")),
+            (step("run = [\"a\", \"{out}\"]\nargs = { out = \"[a-z]+\" }"), argument("out")),
+            (step("tests = \"EditMode\"\nplace = \"unity\"\nargs = { x = \"[a-z]+\" }"), argument("x")),
+            (check(1, "", "[land]\nchecks = [\"b\"]"), argument("x")),
+            (check(1, "", "[tests]\nchoose = [\"a\", \"{x}\"]"), argument("x")),
+        ] {
+            assert_eq!(found, Err(wrong));
+        }
+        for name in ["sum", "chat", "r12", "Unity", "\"a/b\"", "\"..\"", "\"\""] {
+            let wrong = Wrong::NoPlace(name.trim_matches('"').to_owned());
+            assert_eq!(check(1, "", &format!("[places.{name}]")), Err(wrong));
+        }
+        assert_eq!(check(1, "", "[places.render-2]"), Ok(()));
     }
 }

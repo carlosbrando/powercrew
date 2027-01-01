@@ -40,7 +40,6 @@ fn a_step_survives_the_trip_to_its_job() {
 }
 
 #[test]
-#[ignore = "waits for `Recipe::check`"]
 fn every_name_in_the_examples_exists() {
     for recipe in recipes() {
         assert_eq!(recipe.check(), Ok(()));

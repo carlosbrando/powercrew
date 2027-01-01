@@ -42,7 +42,8 @@ limit = "30m"
 
 [steps.hull]
 says = "Shape the boats in Blender"
-run = ["blender", "-b", "Art/boats.blend", "--python", "tools/boats.py"]
+# Without `--python-exit-code`, Blender is fine with a script that fails.
+run = ["blender", "-b", "Art/boats.blend", "--python-exit-code", "1", "--python", "tools/boats.py"]
 place = "art"
 kind = "blender"
 agents = true
