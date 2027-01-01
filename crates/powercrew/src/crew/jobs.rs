@@ -88,6 +88,12 @@ pub fn look(home: &Home, name: &str) -> Result<State> {
     })
 }
 
+/// The process that stays with it, and its start.
+pub fn watcher(home: &Home, name: &str) -> Option<(i32, u64)> {
+    let record = Record::read(&detached::file(home, name, "json").ok()?)?;
+    Some((record.watcher.pid, record.watcher.start))
+}
+
 /// Sends a signal to what runs there: its watcher passes it on. SIGKILL goes to all of it, the watcher included, and then
 /// the job is `Lost`. When it is over, nobody is reached.
 pub fn signal(home: &Home, name: &str, number: i32) -> Result<()> {
@@ -103,13 +109,13 @@ pub fn signal(home: &Home, name: &str, number: i32) -> Result<()> {
 }
 
 #[cfg(not(test))]
-fn this_program() -> Result<PathBuf> {
+pub fn this_program() -> Result<PathBuf> {
     Ok(std::env::current_exe()?)
 }
 
 /// A test of a part is a program of its own, in a folder below the real one.
 #[cfg(test)]
-fn this_program() -> Result<PathBuf> {
+pub fn this_program() -> Result<PathBuf> {
     let me = std::env::current_exe()?;
     let built = me.ancestors().map(|folder| folder.join("powercrew")).find(|path| path.is_file());
     Ok(built.expect("`cargo test` builds it"))

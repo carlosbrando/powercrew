@@ -1,0 +1,13 @@
+{"type":"thread.started","thread_id":"00000000-0000-7000-8000-000000000001"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Invented warning that changes nothing.","severity":"warning"}}
+{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"**Looking at the boat**"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'ls Assets'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'ls Assets'","aggregated_output":"Boat.cs\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_3","type":"file_change","changes":[{"path":"/games/one/Assets/Boat.cs","kind":"update"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"/games/one/Assets/Boat.cs","kind":"update"}],"status":"completed"}}
+{"type":"item.started","item":{"id":"item_4","type":"web_search","query":""}}
+{"type":"item.completed","item":{"id":"item_4","type":"web_search","query":"how do boats float"}}
+{"type":"item.completed","item":{"id":"item_5","type":"mcp_tool_call","server":"powercrew","tool":"done","arguments":{"summary":"The boat floats."},"result":{"content":[{"type":"text","text":"Noted. End your turn now. The answer comes as the next message."}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_6","type":"agent_message","text":"The boat floats."}}
+{"type":"turn.completed","usage":{"input_tokens":5400,"cached_input_tokens":4100,"cache_write_input_tokens":0,"output_tokens":310,"reasoning_output_tokens":120}}

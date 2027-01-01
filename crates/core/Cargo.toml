@@ -12,10 +12,11 @@ workspace = true
 
 [features]
 # The crew is built next to the rest and is off until its parts are joined.
-crew = ["dep:toml"]
+crew = ["dep:toml", "dep:serde_json"]
 
 [dependencies]
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 
 [dev-dependencies]
