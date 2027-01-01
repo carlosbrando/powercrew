@@ -107,11 +107,11 @@ fn stopping_a_step_says_that_the_whole_script_ends() {
 
 #[test]
 fn what_was_typed_wrong_is_said_in_the_language_of_the_owner() {
-    let world = World::new("language = \"pt\"");
+    let world = World::new("");
     let long = world.root.join("x".repeat(100));
     let wrong = |args: &[&str], home: &Path| {
         let mut command = world.command(args);
-        let out = command.env("POWERCREW_HOME", home).env("POWERCREW_LANG", "").env("LANG", "pt_BR.UTF-8").output();
+        let out = command.env("POWERCREW_HOME", home).env("POWERCREW_LANG", "pt").output();
         text(&out.unwrap().stderr)
     };
     let home = world.root.join("h");

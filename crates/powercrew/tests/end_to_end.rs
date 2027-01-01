@@ -6,8 +6,9 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -794,32 +795,40 @@ fn a_warm_editor_that_hid_is_found_by_its_project() {
     check_warm_editor("setsid");
 }
 
+/// How long a terminal may show nothing new.
+const SCREEN_LIMIT: Duration = Duration::from_secs(40);
+
 /// A command line in a terminal, with somebody at the keyboard.
 struct Terminal {
     script: Child,
     keys: ChildStdin,
-    screen: ChildStdout,
+    screen: Receiver<u8>,
 }
 
 impl Terminal {
     fn new(world: &World, line: &str) -> Terminal {
         let program = Path::new("/usr/bin/script");
         let mut command = if cfg!(target_os = "macos") {
-            // This `script` answers 2 when a program ends by Ctrl-C. A shell that survives it answers 130.
-            world.program(program, &["-q", "/dev/null", "sh", "-c", &format!("trap : INT; {line}; exit $?")])
+            // This `script` answers 2 when a program ends by Ctrl-C. A shell that survives the keys answers 130.
+            world.program(program, &["-q", "/dev/null", "sh", "-c", &format!("trap : INT QUIT; {line}; exit $?")])
         } else {
             world.program(program, &["-qec", line, "/dev/null"])
         };
         let mut script = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let (keys, screen) = (script.stdin.take().unwrap(), script.stdout.take().unwrap());
+        let (keys, output) = (script.stdin.take().unwrap(), script.stdout.take().unwrap());
+        let (shows, screen) = mpsc::channel();
+        let output = BufReader::new(output).bytes();
+        thread::spawn(move || output.map_while(Result::ok).try_for_each(|byte| shows.send(byte)));
         Terminal { script, keys, screen }
     }
 
     fn until(&mut self, wanted: &str) {
         let mut seen = Vec::new();
-        let mut byte = [0; 1];
-        while !text(&seen).contains(wanted) && self.screen.read(&mut byte).unwrap() == 1 {
-            seen.push(byte[0]);
+        while !text(&seen).contains(wanted) {
+            match self.screen.recv_timeout(SCREEN_LIMIT) {
+                Ok(byte) => seen.push(byte),
+                Err(error) => panic!("the terminal never said {wanted:?}: {error}\n{}", text(&seen)),
+            }
         }
         sleep(Duration::from_millis(300));
     }
@@ -835,9 +844,15 @@ impl Terminal {
 
     /// The rest of the screen, and the exit code.
     fn end(mut self) -> (String, i32) {
-        let mut rest = String::new();
-        self.screen.read_to_string(&mut rest).unwrap();
-        (rest, self.script.wait().unwrap().code().unwrap())
+        let mut rest = Vec::new();
+        loop {
+            match self.screen.recv_timeout(SCREEN_LIMIT) {
+                Ok(byte) => rest.push(byte),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(error) => panic!("the terminal does not close: {error}\n{}", text(&rest)),
+            }
+        }
+        (text(&rest), self.script.wait().unwrap().code().unwrap())
     }
 }
 

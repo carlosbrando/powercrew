@@ -392,21 +392,44 @@ fn ctrl_backslash_does_not_end_what_survives_it() {
     assert_eq!((terminal.end().1, lines(&world, "log")), (3, 1));
 }
 
+/// What a shell does for `command < /dev/null &`, `fg`, Ctrl-Z and `fg` again. Every shell has its own way with jobs in a
+/// script, and this one is the same everywhere.
+const FRONT_AND_BACK: &str = r#"
+use POSIX qw(setpgid tcsetpgrp getpgrp WNOHANG WUNTRACED);
+$| = 1;
+$SIG{TTOU} = "IGNORE";
+my $command = fork;
+if (!$command) {
+    setpgid(0, 0);
+    open STDIN, "<", "/dev/null";
+    $SIG{TTOU} = "DEFAULT";
+    exec @ARGV;
+}
+setpgid($command, $command);
+select undef, undef, undef, 0.1 until -s "me.pid";
+tcsetpgrp(2, $command);
+print "front\n";
+waitpid $command, WUNTRACED;
+tcsetpgrp(2, getpgrp);
+print waitpid($command, WNOHANG) == 0 ? "stopped\n" : "over\n";
+select undef, undef, undef, 0.1 until -e "back";
+tcsetpgrp(2, $command);
+kill "CONT", -$command;
+waitpid $command, 0;
+"#;
+
 #[test]
 fn ctrl_z_stops_what_was_brought_to_the_front() {
     let world = World::started("mode = \"queue\"");
     fs::write(world.path("prog.sh"), counter(600)).unwrap();
-    let script = format!(
-        "set -m; {POWERCREW} run -- sh prog.sh < /dev/null & while [ ! -s me.pid ]; do sleep 0.1; done; \
-         echo front; fg; echo stopped; while [ ! -e over ]; do sleep 0.1; done; fg"
-    );
-    let mut terminal = bash(&world, &script);
+    fs::write(world.path("shell.pl"), FRONT_AND_BACK).unwrap();
+    let mut terminal = Terminal::new(&world, &format!("perl shell.pl {POWERCREW} run -- sh prog.sh"));
     terminal.until("front");
     terminal.write(&[26]);
     terminal.until("stopped");
     let pid = pid_in(&world.path("me.pid")).unwrap();
     let stopped = is_stopped(pid);
-    fs::write(world.path("over"), "").unwrap();
+    fs::write(world.path("back"), "").unwrap();
     world.until("it goes on", |_| !is_stopped(pid));
     sleep(Duration::from_millis(500));
     terminal.press_ctrl_c();
