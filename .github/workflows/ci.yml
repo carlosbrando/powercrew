@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The release runs all of this again before it publishes.
+  workflow_call:
+    secrets:
+      FORBIDDEN_WORDS:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  # The free macOS runner has little disk. This keeps the line numbers of a failure and leaves out the rest.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  lint:
+    name: Format and lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --workspace
+      # They install a real background service, so they only run here and never on somebody's Mac by accident.
+      - name: Tests that change the Mac
+        if: runner.os == 'macOS'
+        run: cargo test --locked --workspace -- --ignored
+
+  installer:
+    name: Installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/install.sh
+
+  scripts:
+    name: Scripts and workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/tools.sh "$RUNNER_TEMP/tools" shellcheck actionlint
+      - run: '"$RUNNER_TEMP/tools/shellcheck" install.sh tests/*.sh .github/scripts/*.sh'
+      - run: '"$RUNNER_TEMP/tools/actionlint" -shellcheck "$RUNNER_TEMP/tools/shellcheck"'
+      - run: tests/forbidden-words.sh
+
+  secrets:
+    name: Secrets and private words
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: .github/scripts/tools.sh "$RUNNER_TEMP/tools" gitleaks
+      - run: '"$RUNNER_TEMP/tools/gitleaks" git --redact --no-banner .'
+      - name: Look for private words
+        env:
+          FORBIDDEN_WORDS: ${{ secrets.FORBIDDEN_WORDS }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # The first push to a branch has nothing before it, and a rewritten one has something that is gone.
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            commits=$BEFORE..$AFTER
+          else
+            commits=$AFTER
+          fi
+          .github/scripts/forbidden-words.sh "$commits"
+
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - run: .github/scripts/tools.sh "$RUNNER_TEMP/tools" cargo-deny
+      - run: '"$RUNNER_TEMP/tools/cargo-deny" --locked check'
+
+  # The one check that the protection of `main` has to ask for.
+  ready:
+    name: Ready
+    if: always()
+    needs: [lint, test, installer, scripts, secrets, dependencies]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ]; done

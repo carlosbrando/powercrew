@@ -1,0 +1,34 @@
+[package]
+name = "powercrew"
+description = "Runs several coding agents and heavy game tools on one computer without running out of memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+powercrew-core.workspace = true
+powercrew-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+# macOS ships SQLite; elsewhere it is built in.
+[target.'cfg(target_os = "macos")'.dependencies]
+rusqlite = "0.44"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile.workspace = true

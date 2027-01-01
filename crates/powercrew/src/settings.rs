@@ -1,0 +1,403 @@
+//! The settings of this machine (`~/.powercrew/config.toml`) and of a project (`powercrew.toml`).
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use anyhow::{Context, Result, anyhow, bail};
+use powercrew_core::governor::{Limits, Mode};
+use powercrew_core::kinds::{KindSettings, Kinds};
+use powercrew_core::units::{Size, Span};
+use powercrew_core::{Millis, SECOND};
+use serde::Deserialize;
+
+use crate::paths::{Home, name_of, write_atomically};
+use crate::text::{self, Lang, plain};
+
+/// The file a project uses to declare its own heavy commands.
+pub const PROJECT_FILE: &str = "powercrew.toml";
+/// Nobody writes this much by hand. What it asks for travels in one message, which has a limit too.
+const LARGEST_PROJECT_FILE: u64 = 64 << 10;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub mode: Mode,
+    pub language: Option<Lang>,
+    /// Keep the computer awake while it is plugged in.
+    pub keep_awake: bool,
+    pub limits: LimitSettings,
+    pub waits: Waits,
+    pub kinds: BTreeMap<String, KindSettings>,
+    /// The file has a mistake, so these are the starting settings.
+    #[serde(skip)]
+    pub broken: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: Mode::default(),
+            language: None,
+            keep_awake: true,
+            limits: LimitSettings::default(),
+            waits: Waits::default(),
+            kinds: BTreeMap::new(),
+            broken: false,
+        }
+    }
+}
+
+/// What to change in the limits that suit this machine.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitSettings {
+    pub slack: Option<Size>,
+    pub tight_slack: Option<Size>,
+    pub disk_floor: Option<Size>,
+    pub agents: Option<u32>,
+    pub capacity: BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Waits {
+    /// How long a job waits for the service to come back before it goes on without it.
+    pub service: Span,
+    /// How long a command started by an agent waits in line before it answers "try again later". Agents give up on
+    /// commands that take minutes to say something.
+    pub agent: Span,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Waits { service: Span(10 * SECOND), agent: Span(90 * SECOND) }
+    }
+}
+
+impl Waits {
+    pub fn service(&self) -> Millis {
+        self.service.0
+    }
+
+    pub fn agent(&self) -> Millis {
+        self.agent.0
+    }
+}
+
+impl Settings {
+    pub fn load(home: &Home) -> Result<Settings> {
+        let path = home.settings();
+        let text = read(&path)?;
+        let lang = Lang::choose(language_in(&text));
+        let settings: Settings =
+            toml::from_str(&text).map_err(|error| mistake(lang, &path, &text, error.span(), error.message()))?;
+        check_names(lang, &path, &settings.kinds)?;
+        Ok(settings)
+    }
+
+    /// The settings, or the starting ones with a complaint. A typo must never stop somebody's work.
+    pub fn load_or_default(home: &Home) -> Settings {
+        Settings::load(home).unwrap_or_else(|error| {
+            let settings = Settings::starting(home);
+            let for_now = settings.lang().pick(
+                "until it is fixed, the starting settings count",
+                "até ser consertado, valem as configurações iniciais",
+            );
+            text::say(format!("{error:#}; {for_now}"));
+            settings
+        })
+    }
+
+    /// What counts when the file cannot be used.
+    pub fn starting(home: &Home) -> Settings {
+        let language = read(&home.settings()).ok().and_then(|text| language_in(&text));
+        Settings { broken: true, language, ..Settings::default() }
+    }
+
+    /// Whether every file that counts in this folder could be read.
+    pub fn were_read(&self, folder: &Path) -> bool {
+        !self.broken && project_file(folder).is_none_or(|path| project_kinds(self.lang(), &path).is_ok())
+    }
+
+    fn lang(&self) -> Lang {
+        Lang::choose(self.language)
+    }
+
+    pub fn limits(&self, ram: u64, disk_total: u64) -> Limits {
+        let mut limits = Limits::for_machine(ram, disk_total);
+        if let Some(Size(slack)) = self.limits.slack {
+            limits.slack = slack;
+            limits.tight_slack = slack / 2;
+        }
+        if let Some(Size(slack)) = self.limits.tight_slack {
+            limits.tight_slack = slack;
+        }
+        if let Some(Size(floor)) = self.limits.disk_floor {
+            limits.disk_floor = floor;
+        }
+        limits.agents = self.limits.agents;
+        limits.capacity.extend(self.limits.capacity.clone());
+        limits
+    }
+
+    /// The kinds this machine knows, without those of any project.
+    pub fn kinds(&self) -> Kinds {
+        let mut kinds = Kinds::default();
+        for (name, settings) in &self.kinds {
+            kinds.apply(name, settings);
+        }
+        kinds
+    }
+
+    /// The kinds as seen from a folder: the project may add commands and figures, and this machine has the last word.
+    pub fn kinds_in(&self, folder: &Path) -> Kinds {
+        let mut kinds = Kinds::default();
+        if let Some(path) = project_file(folder) {
+            match project_kinds(self.lang(), &path) {
+                Ok(project) => project.iter().for_each(|(name, settings)| kinds.apply(name, settings)),
+                Err(error) => text::say(format!("{error:#}")),
+            }
+        }
+        for (name, settings) in &self.kinds {
+            kinds.apply(name, settings);
+        }
+        kinds
+    }
+}
+
+/// The text of the file, which is empty when there is none.
+fn read(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.with_context(|| format!("cannot read {}", name_of(path))),
+    }
+}
+
+/// The language that a file asks for, even when the rest of it cannot be read. The mistake is then said in it.
+fn language_in(text: &str) -> Option<Lang> {
+    let settings = text.lines().map_while(|line| (!line.trim_start().starts_with('[')).then_some(line));
+    let mut values = settings.filter_map(|line| line.trim().strip_prefix("language")?.trim_start().strip_prefix('='));
+    values.find_map(|value| match value.trim_start().get(1..3)? {
+        "pt" => Some(Lang::Pt),
+        "en" => Some(Lang::En),
+        _ => None,
+    })
+}
+
+fn project_file(folder: &Path) -> Option<PathBuf> {
+    folder.ancestors().map(|folder| folder.join(PROJECT_FILE)).find(|path| path.is_file())
+}
+
+fn project_kinds(lang: Lang, path: &Path) -> Result<BTreeMap<String, KindSettings>> {
+    // Other parts of the file belong to other features, so they are not judged here.
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        kinds: BTreeMap<String, KindSettings>,
+    }
+    if fs::metadata(path).is_ok_and(|file| file.len() > LARGEST_PROJECT_FILE) {
+        let limit = LARGEST_PROJECT_FILE >> 10;
+        bail!(lang.pick(
+            format!("{PROJECT_FILE} is larger than {limit} KB, so it was not read"),
+            format!("o {PROJECT_FILE} passa de {limit} KB, então não foi lido"),
+        ));
+    }
+    let text = fs::read_to_string(path).with_context(|| format!("cannot read {PROJECT_FILE}"))?;
+    let file: File =
+        toml::from_str(&text).map_err(|error| mistake(lang, path, &text, error.span(), error.message()))?;
+    check_names(lang, path, &file.kinds)?;
+    Ok(file.kinds)
+}
+
+/// Where the mistake is and what the parser says about it. The line itself is not repeated: it can be private, and in a
+/// project it can hold orders for the terminal.
+fn mistake(lang: Lang, path: &Path, text: &str, span: Option<Range<usize>>, message: &str) -> anyhow::Error {
+    let before = text.as_bytes().iter().take(span.map_or(0, |span| span.start));
+    let line = 1 + before.filter(|byte| **byte == b'\n').count();
+    let (file, message) = (name_of(path), plain(message));
+    anyhow!(lang.pick(
+        format!("{file} has a mistake in line {line}: {message}"),
+        format!("o {file} tem um erro na linha {line}: {message}"),
+    ))
+}
+
+/// These names are shown on terminals and written to the database.
+fn check_names(lang: Lang, path: &Path, kinds: &BTreeMap<String, KindSettings>) -> Result<()> {
+    let is_good = |name: &str| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "-_.@".contains(c));
+    let needs = kinds.values().filter_map(|kind| kind.needs.as_ref()).flatten();
+    match kinds.keys().chain(needs).find(|name| !is_good(name)) {
+        Some(name) => {
+            let (file, name) = (name_of(path), plain(name));
+            bail!(lang.pick(
+                format!("{file} has a mistake: the name `{name}` can only have letters, digits, `-`, `_`, `.` and `@`"),
+                format!("o {file} tem um erro: o nome `{name}` só pode ter letras, números, `-`, `_`, `.` e `@`"),
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Changes one setting and leaves the rest of the file, comments included, as it is.
+pub fn change(home: &Home, key: &str, value: impl Into<toml_edit::Value>) -> Result<()> {
+    home.create()?;
+    let path = home.settings();
+    let text = read(&path)?;
+    let lang = Lang::choose(language_in(&text));
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error: toml_edit::TomlError| mistake(lang, &path, &text, error.span(), error.message()))?;
+    let mut value = value.into();
+    match document.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(old) => {
+            // The comment at the end of the line belongs to the value.
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        None => document[key] = toml_edit::value(value),
+    }
+    write_atomically(&path, &document.to_string()).with_context(|| format!("cannot write {}", name_of(&path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use powercrew_core::units::GB;
+
+    fn home() -> (tempfile::TempDir, Home) {
+        let place = tempfile::tempdir().unwrap();
+        let home = Home::at(place.path());
+        (place, home)
+    }
+
+    #[test]
+    fn without_a_file_it_only_observes() {
+        let (_place, home) = home();
+        let settings = Settings::load(&home).unwrap();
+        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.mode, Mode::Observe);
+    }
+
+    #[test]
+    fn a_full_file_is_read() {
+        let (_place, home) = home();
+        let text = "mode = \"full\"\nlanguage = \"pt\"\nkeep_awake = false\n\
+            [limits]\nslack = \"6GB\"\nagents = 4\ncapacity = { unity = 2 }\n\
+            [waits]\nservice = \"2s\"\nagent = 30\n\
+            [kinds.unity]\nmemory = \"10GB\"\n";
+        fs::write(home.settings(), text).unwrap();
+        let settings = Settings::load(&home).unwrap();
+        assert_eq!((settings.mode, settings.language, settings.keep_awake), (Mode::Full, Some(Lang::Pt), false));
+        assert_eq!((settings.waits.service(), settings.waits.agent()), (2_000, 30_000));
+        let limits = settings.limits(64 * GB, 1000 * GB);
+        assert_eq!((limits.slack, limits.tight_slack, limits.agents), (6 * GB, 3 * GB, Some(4)));
+        assert_eq!(limits.capacity["unity"], 2);
+        assert_eq!(settings.kinds().get("unity").memory, 10 * GB);
+    }
+
+    #[test]
+    fn a_mistake_names_the_file_and_never_stops_the_work() {
+        let (_place, home) = home();
+        fs::write(home.settings(), "mdoe = \"full\"").unwrap();
+        assert!(format!("{:#}", Settings::load(&home).unwrap_err()).contains("config.toml"));
+        assert_eq!(Settings::load_or_default(&home), Settings { broken: true, ..Settings::default() });
+    }
+
+    #[test]
+    fn a_mistake_is_said_by_its_line_and_never_repeated() {
+        let (_place, home) = home();
+        let said = |text: &str| {
+            fs::write(home.settings(), text).unwrap();
+            let read = format!("{:#}", Settings::load(&home).unwrap_err());
+            assert!(!read.contains(['\n', '\u{1b}']) && !read.contains("secret"), "{read}");
+            assert!(read.starts_with("config.toml has a mistake"), "the folder is not shown: {read}");
+            read
+        };
+        let unfinished = "keep_awake = true\n\nlanguage = \"secret \u{1b}[2J";
+        assert!(said(unfinished).contains("in line 3: "), "{}", said(unfinished));
+        let change = format!("{:#}", change(&home, "mode", "off").unwrap_err());
+        assert!(change.starts_with("config.toml has a mistake in line 3: ") && !change.contains("secret"), "{change}");
+        assert!(said("\n\"\\u001b[2J\" = 1").contains("line 2: unknown field `?[2J`"));
+        assert!(said("mode = \"off\"\n[kinds.x]\nmemory = \"8 cats\"").contains("in line 3: "));
+    }
+
+    #[test]
+    fn a_mistake_is_said_in_the_language_of_the_file() {
+        let (_place, home) = home();
+        fs::write(home.settings(), "# mine\nlanguage = \"pt\" # sim\nmode = full\n[limits]\n").unwrap();
+        let said = format!("{:#}", Settings::load(&home).unwrap_err());
+        assert!(said.starts_with("o config.toml tem um erro na linha 3: "), "{said}");
+        assert_eq!(Settings::load_or_default(&home).language, Some(Lang::Pt));
+        for (text, language) in [
+            ("language='en'\nx", Some(Lang::En)),
+            ("language = \"", None),
+            ("[x]\nlanguage = \"pt\"", None),
+            ("language = çé", None),
+            ("languages = \"pt\"", None),
+        ] {
+            assert_eq!(language_in(text), language, "{text}");
+        }
+    }
+
+    #[test]
+    fn names_that_could_do_more_than_name_something_are_refused() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join(PROJECT_FILE);
+        let read = |text: &str| {
+            fs::write(&path, text).unwrap();
+            project_kinds(Lang::En, &path).map_err(|error| format!("{error:#}"))
+        };
+        for wrong in
+            ["[kinds.\"\\u001b[2Jx\"]", "[kinds.\"a b\"]", "[kinds.\"\"]", "[kinds.x]\nneeds = [\"gpu\", \"\\u0007\"]"]
+        {
+            let error = read(wrong).unwrap_err();
+            assert!(error.starts_with("powercrew.toml has a mistake: the name `"), "{error}");
+            assert!(!error.contains(char::is_control), "{error}");
+        }
+        let kinds = read("[kinds.\"bake-2_a.b\"]\nneeds = [\"unity@project\", \"câmera\"]").unwrap();
+        assert_eq!(kinds.len(), 1);
+    }
+
+    #[test]
+    fn a_project_file_that_is_too_large_is_left_out() {
+        let (_place, home) = home();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join(PROJECT_FILE);
+        let text = |size: usize| format!("[kinds.bake]\nmemory = \"3GB\"\n#{}", "x".repeat(size));
+        fs::write(&path, text(60 << 10)).unwrap();
+        assert!(Settings::load(&home).unwrap().kinds_in(project.path()).contains("bake"));
+        fs::write(&path, text(64 << 10)).unwrap();
+        assert!(!Settings::load(&home).unwrap().kinds_in(project.path()).contains("bake"));
+        assert_eq!(
+            project_kinds(Lang::En, &path).unwrap_err().to_string(),
+            "powercrew.toml is larger than 64 KB, so it was not read"
+        );
+    }
+
+    #[test]
+    fn changing_a_setting_keeps_the_comments() {
+        let (_place, home) = home();
+        fs::write(home.settings(), "# mine\nkeep_awake = false # at night\n\n[limits]\nagents = 2\n").unwrap();
+        change(&home, "mode", "queue").unwrap();
+        change(&home, "keep_awake", true).unwrap();
+        let text = fs::read_to_string(home.settings()).unwrap();
+        assert!(text.contains("# mine") && text.contains("# at night"), "{text}");
+        let settings = Settings::load(&home).unwrap();
+        assert_eq!((settings.mode, settings.keep_awake, settings.limits.agents), (Mode::Queue, true, Some(2)));
+    }
+
+    #[test]
+    fn a_project_adds_its_commands_and_the_machine_has_the_last_word() {
+        let (_place, home) = home();
+        let project = tempfile::tempdir().unwrap();
+        let inner = project.path().join("Assets/Art");
+        fs::create_dir_all(&inner).unwrap();
+        let text = "[game]\nname = \"One\"\n[kinds.bake]\ncommands = [\"tools/bake\"]\nmemory = \"3GB\"\n";
+        fs::write(project.path().join(PROJECT_FILE), text).unwrap();
+        fs::write(home.settings(), "[kinds.bake]\nmemory = \"5GB\"\n").unwrap();
+        let kinds = Settings::load(&home).unwrap().kinds_in(&inner);
+        assert_eq!(kinds.get("bake").memory, 5 * GB);
+        assert_eq!(kinds.get("bake").commands, ["tools/bake"]);
+    }
+}

@@ -1,0 +1,184 @@
+name: Release
+
+# A new version in Cargo.toml that reaches main becomes a release. Nothing happens when its tag exists already, so this
+# can be run again at any time.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Is there a new version?
+    if: github.repository == 'carlosbrando/powercrew' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      is_new: ${{ steps.read.outputs.is_new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "Cargo.toml says version $version."
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -qxF "refs/tags/v$version" <<<"$tags"; then is_new=false; else is_new=true; fi
+          echo "Is it new? $is_new"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "is_new=$is_new" >>"$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks
+    needs: version
+    if: needs.version.outputs.is_new == 'true'
+    uses: ./.github/workflows/ci.yml
+    secrets:
+      FORBIDDEN_WORDS: ${{ secrets.FORBIDDEN_WORDS }}
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: version
+    if: needs.version.outputs.is_new == 'true'
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # Not the latest: a program built on a newer system does not start on an older one.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      # Without a cache, so that nothing from outside this commit gets into the program.
+      - run: cargo build --release --locked --package powercrew --target "$TARGET"
+      - name: It starts and says the right version
+        run: |
+          said=$("target/$TARGET/release/powercrew" --version)
+          echo "$said"
+          [ "$said" = "powercrew $VERSION" ]
+      - name: It only needs what every Mac has
+        if: runner.os == 'macOS'
+        run: |
+          libraries=$(otool -L "target/$TARGET/release/powercrew" | tail -n +2)
+          echo "$libraries"
+          ! grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)' <<<"$libraries"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powercrew-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/powercrew
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: binaries
+          pattern: powercrew-*
+      - run: |
+          .github/scripts/tools.sh "$RUNNER_TEMP/tools" cargo-about
+          PATH=$RUNNER_TEMP/tools:$PATH .github/scripts/package.sh binaries release
+          cat release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  try:
+    name: Install and remove it (${{ matrix.os }})
+    needs: [version, package]
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Install
+        run: |
+          mkdir -p ~/.local/bin
+          POWERCREW_DOWNLOADS=$PWD/release POWERCREW_VERSION=$VERSION sh <install.sh
+          [ "$(~/.powercrew/bin/powercrew --version)" = "powercrew $VERSION" ]
+          [ "$(~/.local/bin/powercrew --version)" = "powercrew $VERSION" ]
+      - name: The service runs
+        if: runner.os == 'macOS'
+        run: ~/.powercrew/bin/powercrew service status
+      - name: Remove
+        run: |
+          ~/.powercrew/bin/powercrew uninstall --yes
+          [ ! -e ~/.powercrew ]
+          [ ! -L ~/.local/bin/powercrew ]
+
+  publish:
+    name: Publish
+    needs: [version, checks, try]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Say where the files came from
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+      - name: Publish
+        run: |
+          case $(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null || true) in
+            false) echo "v$VERSION is out already." && exit 0 ;;
+            true) gh release delete "v$VERSION" --yes ;;
+          esac
+          # A draft has no tag and nobody sees it. Both change with the last command, once every file is up.
+          gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" --title "Powercrew $VERSION" \
+            --generate-notes
+          gh release edit "v$VERSION" --draft=false --latest

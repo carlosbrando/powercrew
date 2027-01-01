@@ -1,0 +1,303 @@
+//! `powercrew run`: asks for a turn, runs the command as its own child and stays with it until the end.
+//!
+//! The service only counts turns. It never owns the command, so replacing or losing the service does not touch the
+//! work, and the command keeps the folder, the environment and the permissions of whoever typed it.
+
+pub mod detached;
+mod link;
+mod supervisor;
+
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, fs, io};
+
+use anyhow::{Context, Result, bail};
+use powercrew_core::Millis;
+use powercrew_core::classify::{self, Class, SHIMS};
+use powercrew_core::governor::{JobId, Mode};
+use powercrew_core::kinds::{AGENT, Kind, OTHER, Priority};
+pub use powercrew_core::proto::JOB_VARIABLE;
+use powercrew_core::proto::{Enter, ProcId, ToService};
+use powercrew_core::units::GB;
+use sha2::{Digest, Sha256};
+
+use crate::paths::Home;
+use crate::settings::Settings;
+use crate::text::{Lang, plain};
+use crate::{RunArgs, client, gate, shim};
+
+/// "Did not run; try again later", as in `sysexits.h`.
+pub const NOT_NOW: i32 = 75;
+/// "Will never run here", as in `sysexits.h`.
+pub const NEVER: i32 = 69;
+/// The owner ended it with `powercrew stop`: the same as Ctrl-C.
+pub const STOPPED: i32 = 130;
+/// What to set aside for work whose settings could not be read.
+const CAREFUL: u64 = 4 * GB;
+
+/// What was asked for, before looking at it.
+pub struct Ask {
+    program: OsString,
+    args: Vec<OsString>,
+    kind: Option<String>,
+    priority: Priority,
+    memory: Option<u64>,
+    wait: Option<Millis>,
+    quiet: bool,
+    /// The name of a detached job.
+    record: Option<String>,
+}
+
+impl Ask {
+    pub fn from_shim(program: OsString, args: Vec<OsString>) -> Ask {
+        let priority = Priority::default();
+        Ask { program, args, kind: None, priority, memory: None, wait: None, quiet: false, record: None }
+    }
+}
+
+/// A command that is ready to ask for its turn.
+struct Work {
+    program: PathBuf,
+    args: Vec<OsString>,
+    enter: Enter,
+    /// How long to stay in line. `None` is for ever.
+    wait: Option<Millis>,
+    /// How long to wait for a service that is away.
+    service_wait: Millis,
+    /// Nothing is held in this mode, with or without the service.
+    observing: bool,
+    quiet: bool,
+    /// Somebody has to stay until the end to write the result down.
+    recorded: bool,
+}
+
+pub fn command(home: &Home, settings: &Settings, lang: Lang, args: RunArgs) -> Result<i32> {
+    if args.detach {
+        return detached::start(home, lang, &args);
+    }
+    let mut command = args.command.into_iter();
+    let ask = Ask {
+        program: command.next().context("no command")?,
+        args: command.collect(),
+        kind: args.kind,
+        priority: args.priority,
+        memory: args.memory,
+        wait: args.wait,
+        quiet: args.quiet,
+        record: args.record.clone(),
+    };
+    match args.record {
+        Some(name) => detached::record(home, &name, || start(home, settings, lang, ask)),
+        None => start(home, settings, lang, ask),
+    }
+}
+
+pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i32> {
+    let folder = env::current_dir().unwrap_or_default();
+    let typed = ask.program.to_string_lossy().into_owned();
+    // A name that has a shim leads back to us, so the program behind it is found here.
+    let program = Path::new(&typed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| SHIMS.contains(name) || classify::AGENTS.contains(name))
+        .filter(|name| *name == typed || shim::is_us(Path::new(&typed)))
+        .and_then(|name| shim::real_program(home, name))
+        .unwrap_or_else(|| ask.program.clone().into());
+    if settings.mode == Mode::Off {
+        return Ok(shim::hand_over(&program, &ask.args, ask.record.is_some()));
+    }
+
+    let kinds = settings.kinds_in(&folder);
+    let words: Vec<String> = ask.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let class = classify::command(&kinds, &typed, &words);
+    if class == Class::Agent && ask.kind.as_deref().is_none_or(|kind| kind == AGENT) {
+        let name = Path::new(&typed).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        return gate::open(home, lang, &name, &program, &ask.args, ask.record);
+    }
+    let (found, given_project, joins) = match class {
+        Class::Heavy { kind, project, joins } => (Some(kind), project, joins),
+        Class::Uses { project } if ask.kind.is_none() => {
+            tell_open_editor(home, &folder, project);
+            return Ok(shim::hand_over(&program, &ask.args, ask.record.is_some()));
+        }
+        _ => (None, None, false),
+    };
+    let unknown = ask.kind.as_deref().filter(|kind| !kinds.contains(kind));
+    if let Some(kind) = unknown
+        && settings.were_read(&folder)
+    {
+        let names: Vec<&str> = kinds.iter().map(|(name, _)| name).collect();
+        bail!("{} `{kind}`: {}", lang.pick("there is no kind", "não existe o tipo"), names.join(", "));
+    }
+    // The file with the mistake may be the one that explains it, and a mistake there must not keep anybody from working.
+    let careful = Kind { heavy: true, memory: CAREFUL, ..Kind::default() };
+    let is_unknown = unknown.is_some();
+    let name = ask.kind.or(found).unwrap_or_else(|| OTHER.to_owned());
+    let kind = if is_unknown { &careful } else { kinds.get(&name) };
+    let is_unity = Path::new(&typed).ends_with("unity");
+    let given_project = given_project.or_else(|| unity_project().filter(|_| is_unity));
+    let project = project_folder(&folder, given_project.as_deref());
+    let light = !kind.heavy;
+    let enter = Enter {
+        label: label(&typed, &words),
+        priority: ask.priority,
+        parent: parent_job().map(|(job, _)| job),
+        memory: if light { Some(0) } else { ask.memory },
+        starting_memory: Some(kind.memory),
+        disk: Some(if light { 0 } else { kind.disk }),
+        needs: Some(if light { Vec::new() } else { kind.needs.clone() }),
+        repeatable: Some(kind.repeatable && !has_input()),
+        ticket: Some(ticket(&name, &folder, &ask.program, &ask.args)),
+        project: Some(project.to_string_lossy().into_owned()),
+        kind: name,
+        name: ask.record.clone(),
+        joins,
+        ..Enter::default()
+    };
+    let wait = match ask.wait {
+        Some(Millis::MAX) => None,
+        Some(wait) => Some(wait),
+        None => is_agent_shell().then(|| settings.waits.agent()),
+    };
+    let work = Work {
+        program,
+        args: ask.args,
+        enter,
+        wait,
+        service_wait: settings.waits.service(),
+        observing: settings.mode == Mode::Observe,
+        quiet: ask.quiet,
+        recorded: ask.record.is_some(),
+    };
+    supervisor::run(home, lang, &work)
+}
+
+/// Whether the command reads a file or a pipe. It could not be run twice, because the input is only there once.
+fn has_input() -> bool {
+    // SAFETY: an all-zero `stat` is valid, and the call only fills it in.
+    let mode = unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(0, &mut stat) == 0 { stat.st_mode & libc::S_IFMT } else { 0 }
+    };
+    mode == libc::S_IFIFO || mode == libc::S_IFREG
+}
+
+/// A command that works inside an Editor that is already open needs no turn, and while it runs that Editor is in use.
+pub fn tell_open_editor(home: &Home, folder: &Path, project: Option<String>) {
+    let project = project_folder(folder, project.or_else(unity_project).as_deref());
+    let used = ToService::Uses { project: project.to_string_lossy().into_owned() };
+    // The service recognises this process afterwards, because it becomes the program or stays with it. The answer does
+    // not matter, so the wait is short.
+    let _ = client::ask(home, &used, Duration::from_millis(200));
+}
+
+/// The project that the Unity tool takes when none is named.
+fn unity_project() -> Option<String> {
+    env::var("UNITY_PROJECT_PATH").ok().filter(|path| !path.is_empty())
+}
+
+/// Agents run commands with a time limit, and take a long silence for a failure.
+fn is_agent_shell() -> bool {
+    ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "AI_AGENT"].iter().any(|name| env::var_os(name).is_some())
+        && !io::stdin().is_terminal()
+}
+
+/// The program and its verb. The rest of the arguments can be private, and so is everything about a program that we
+/// do not know.
+fn label(typed: &str, words: &[&str]) -> String {
+    let program = &plain(typed.rsplit('/').next().unwrap_or(typed));
+    let verb = words.iter().find(|word| !word.starts_with(['-', '+']));
+    match verb {
+        Some(verb)
+            if SHIMS.contains(&program.as_str())
+                && verb.len() <= 20
+                && verb.chars().all(|c| c.is_ascii_lowercase() || c == '-') =>
+        {
+            format!("{program} {verb}")
+        }
+        _ => program.to_owned(),
+    }
+}
+
+/// Recognises the same command in the same folder. A one-way summary, because arguments can be private.
+fn ticket(kind: &str, folder: &Path, program: &OsString, args: &[OsString]) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut hash = Sha256::new();
+    let parts = [kind.as_bytes(), folder.as_os_str().as_bytes(), program.as_bytes()];
+    for part in parts.into_iter().chain(args.iter().map(|arg| arg.as_bytes())) {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The folder that stands for the project: the one given, or the nearest one above that is a Unity project or a
+/// repository.
+pub fn project_folder(folder: &Path, given: Option<&str>) -> PathBuf {
+    let start = given.map_or_else(|| folder.to_owned(), |given| folder.join(given));
+    let start = fs::canonicalize(&start).unwrap_or(start);
+    let above = |marker: &str| start.ancestors().find(|folder| folder.join(marker).exists()).map(Path::to_owned);
+    above("ProjectSettings/ProjectVersion.txt").or_else(|| above(".git")).unwrap_or(start)
+}
+
+pub fn proc_id(pid: i32) -> Option<ProcId> {
+    powercrew_host::process(pid).map(|process| ProcId { pid, start: process.start })
+}
+
+/// The job this process runs inside of, and the process that watches it. A variable can outlive its job, so the
+/// watcher has to be alive and above us.
+pub fn parent_job() -> Option<(JobId, i32)> {
+    let value = env::var(JOB_VARIABLE).ok()?;
+    let (job, pid) = value.split_once('.')?;
+    let (job, pid): (JobId, i32) = (job.parse().ok()?, pid.parse().ok()?);
+    let tree = powercrew_host::Tree::read().ok()?;
+    let above = tree.ancestors(std::process::id() as i32).any(|process| process.pid == pid);
+    above.then_some((job, pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_never_show_arguments() {
+        assert_eq!(label("dotnet", &["test", "--filter", "Secret"]), "dotnet test");
+        assert_eq!(label("/usr/bin/cargo", &["+nightly", "--quiet", "build"]), "cargo build");
+        assert_eq!(label("unity", &["/games/one"]), "unity");
+        assert_eq!(label("tools/bake", &["secret"]), "bake");
+        assert_eq!(label("xcodebuild", &["-scheme", "Secret"]), "xcodebuild");
+        assert_eq!(label("tools/ba\u{1b}[31mke", &[]), "ba?[31mke");
+    }
+
+    #[test]
+    fn the_same_command_gets_the_same_ticket() {
+        let folder = Path::new("/games/one");
+        let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let one = ticket("unity", folder, &"unity".into(), &args(&["test", "a"]));
+        assert_eq!(one, ticket("unity", folder, &"unity".into(), &args(&["test", "a"])));
+        assert_ne!(one, ticket("unity", folder, &"unity".into(), &args(&["testa"])));
+        assert_ne!(one, ticket("unity", Path::new("/games/two"), &"unity".into(), &args(&["test", "a"])));
+    }
+
+    #[test]
+    fn the_project_is_found_from_inside_it() {
+        let place = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(place.path()).unwrap();
+        let game = root.join("repo/game");
+        fs::create_dir_all(game.join("Assets/Art")).unwrap();
+        fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("repo/tools")).unwrap();
+        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "").unwrap();
+        assert_eq!(project_folder(&game.join("Assets/Art"), None), game);
+        assert_eq!(project_folder(&root, Some("repo/game/")), game);
+        assert_eq!(project_folder(&root.join("repo/tools"), None), root.join("repo"));
+        assert_eq!(
+            project_folder(&root, None).as_path(),
+            root.ancestors().find(|f| f.join(".git").exists()).unwrap_or(&root)
+        );
+    }
+}
