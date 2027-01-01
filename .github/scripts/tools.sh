@@ -7,9 +7,10 @@ folder=$1
 shift
 mkdir -p "$folder"
 
-# The program, the address of its archive and the checksum of that archive.
+# The program, the address of its archive and the checksum of that archive. GitHub refuses a download now and then, and
+# gives it a moment later.
 get() {
-    curl --proto '=https' --tlsv1.2 --retry 3 -fsSL -o "$folder/$1.archive" "https://github.com/$2"
+    curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors -fsSL -o "$folder/$1.archive" "https://github.com/$2"
     echo "$3  $folder/$1.archive" | sha256sum --check --quiet
     mkdir "$folder/$1.files"
     tar -xf "$folder/$1.archive" -C "$folder/$1.files"

@@ -116,8 +116,15 @@ fn what_a_moved_command_starts_is_as_patient_as_it() {
         hook(&world, &[], json!({ "command": line }), "default").unwrap();
     }
     three_hours_pass(&world);
-    assert_eq!(code(&soon(shell(&world, SESSION, "swift build"))), 75, "somebody looks at what another agent starts");
-    let mut moved = Job(Some(shell(&world, SESSION, "dotnet test").spawn().unwrap()));
+    // The computer may have a real one of both.
+    let ours = format!("{}:{}:/usr/bin:/bin", world.root.join("h/shims").display(), world.root.join("bin").display());
+    let typed = |line: &str| {
+        let mut command = shell(&world, SESSION, line);
+        command.env("PATH", &ours);
+        command
+    };
+    assert_eq!(code(&soon(typed("swift build"))), 75, "somebody looks at what another agent starts");
+    let mut moved = Job(Some(typed("dotnet test").spawn().unwrap()));
     world.until("the step waits", |world| world.jobs().iter().any(|job| job.state == Doing::Waiting));
     sleep(Duration::from_secs(2));
     assert!(!moved.is_over(), "the step gave up");
