@@ -1,0 +1,7 @@
+{
+  "endpoint": "https://web.push.apple.com/made-up",
+  "keys": {
+    "p256dh": "BMadeUpKey",
+    "auth": "made-up"
+  }
+}

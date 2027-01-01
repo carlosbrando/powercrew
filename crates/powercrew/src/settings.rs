@@ -30,6 +30,8 @@ pub struct Settings {
     pub limits: LimitSettings,
     pub waits: Waits,
     pub kinds: BTreeMap<String, KindSettings>,
+    #[cfg(feature = "crew")]
+    pub crew: CrewSettings,
     /// The file has a mistake, so these are the starting settings.
     #[serde(skip)]
     pub broken: bool,
@@ -44,7 +46,44 @@ impl Default for Settings {
             limits: LimitSettings::default(),
             waits: Waits::default(),
             kinds: BTreeMap::new(),
+            #[cfg(feature = "crew")]
+            crew: CrewSettings::default(),
             broken: false,
+        }
+    }
+}
+
+/// Agents that carry out what is asked for on the phone.
+#[cfg(feature = "crew")]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CrewSettings {
+    pub on: bool,
+    /// How many agents work at once. Without it, what suits this computer.
+    pub rounds: Option<usize>,
+    /// Where the clones and the folders of the requests are. `~/` is the home of the owner.
+    pub folder: PathBuf,
+    /// The port on this computer that Tailscale brings the phone to.
+    pub port: u16,
+    /// What the phone calls this computer, such as `https://mac.example.ts.net`. Written by `powercrew phone`.
+    pub address: Option<String>,
+    /// Another agent reads each change.
+    pub review: bool,
+    /// Hours without notices, such as `["23:00", "08:00"]`.
+    pub quiet: Option<[String; 2]>,
+}
+
+#[cfg(feature = "crew")]
+impl Default for CrewSettings {
+    fn default() -> Self {
+        CrewSettings {
+            on: false,
+            rounds: None,
+            folder: "~/Powercrew".into(),
+            port: 7717,
+            address: None,
+            review: true,
+            quiet: None,
         }
     }
 }
@@ -474,5 +513,17 @@ mod tests {
         let kinds = Settings::load(&home).unwrap().kinds_in(&inner);
         assert_eq!(kinds.get("bake").memory, 5 * GB);
         assert_eq!(kinds.get("bake").commands, ["tools/bake"]);
+    }
+
+    #[cfg(feature = "crew")]
+    #[test]
+    fn the_crew_is_off_until_somebody_turns_it_on() {
+        let (_place, home) = home();
+        assert!(!Settings::load(&home).unwrap().crew.on);
+        let text = "[crew]\non = true\nrounds = 4\nfolder = \"/games\"\nquiet = [\"23:00\", \"08:00\"]\n";
+        fs::write(home.settings(), text).unwrap();
+        let crew = Settings::load(&home).unwrap().crew;
+        assert_eq!((crew.on, crew.rounds, crew.port, crew.review), (true, Some(4), 7717, true));
+        assert_eq!((crew.folder, crew.quiet), ("/games".into(), Some(["23:00".to_owned(), "08:00".to_owned()])));
     }
 }

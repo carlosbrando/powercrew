@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The crew is built next to the rest and is off until its parts are joined.
+crew = ["powercrew-core/crew"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

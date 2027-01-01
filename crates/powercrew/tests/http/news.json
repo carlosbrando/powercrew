@@ -1,0 +1,181 @@
+{
+  "now": 1798770115,
+  "app": {
+    "version": "0.2.0",
+    "lang": "en",
+    "key": "BMadeUpKey"
+  },
+  "projects": [
+    {
+      "id": 1,
+      "name": "Paper Boats",
+      "chat": 3,
+      "play": {
+        "running": false,
+        "says": "Leave the iPhone unlocked near the Mac."
+      }
+    },
+    {
+      "id": 2,
+      "name": "Word Count",
+      "chat": 9,
+      "play": null
+    }
+  ],
+  "requests": [
+    {
+      "id": 14,
+      "project": 1,
+      "title": "Reeds slow the boats",
+      "group": "needs_you",
+      "says": "Needs your answer",
+      "since": 1798769000,
+      "card": {
+        "id": 55,
+        "text": "Should a boat sink when it touches the reeds?",
+        "options": [
+          "Yes",
+          "No, it only slows down"
+        ],
+        "best": 1,
+        "takes_words": true
+      }
+    },
+    {
+      "id": 12,
+      "project": 1,
+      "title": "Boats float both ways",
+      "group": "working",
+      "says": "Changing Boat.cs",
+      "since": 1798770000,
+      "card": null
+    },
+    {
+      "id": 15,
+      "project": 1,
+      "title": "Louder rain",
+      "group": "waiting",
+      "says": "Waiting for Unity, which is with Boats float both ways",
+      "since": 1798770050,
+      "card": null
+    },
+    {
+      "id": 11,
+      "project": 1,
+      "title": "Ducks look at boats",
+      "group": "done",
+      "says": "In the game",
+      "since": 1798760000,
+      "card": null
+    }
+  ],
+  "request": {
+    "id": 12,
+    "understood": "Boats can also go up the stream, more slowly.",
+    "doing": "Changing Boat.cs",
+    "words": [
+      {
+        "id": 340,
+        "once": "00000000-0000-4000-8000-000000000001",
+        "who": "owner",
+        "text": "The boats should float both ways",
+        "files": [
+          {
+            "id": "f_9c01",
+            "kind": "jpeg"
+          }
+        ],
+        "at": 1798769900
+      },
+      {
+        "id": 341,
+        "once": "00000000-0000-4000-8000-000000000002",
+        "who": "agent",
+        "text": "They float both ways now. I am running the tests.",
+        "files": [],
+        "at": 1798770101
+      },
+      {
+        "id": 342,
+        "once": "00000000-0000-4000-8000-000000000003",
+        "who": "service",
+        "text": "The step `play-tests` failed: Boats.UpTheStream. Mend it and call `done`.",
+        "files": [],
+        "at": 1798770103
+      },
+      {
+        "id": 343,
+        "once": "00000000-0000-4000-8000-000000000004",
+        "who": "owner",
+        "text": "Also the small one",
+        "files": [],
+        "at": 1798770110
+      }
+    ],
+    "read": 340,
+    "steps": [
+      {
+        "name": "Rules of the game, without Unity",
+        "light": "good",
+        "says": "All 41 tests are fine",
+        "took": 41,
+        "files": []
+      },
+      {
+        "name": "Tests in Play Mode",
+        "light": "bad",
+        "says": "1 of 60 tests failed. There are 208",
+        "took": 312,
+        "files": [
+          {
+            "id": "f_9c02",
+            "kind": "text"
+          }
+        ]
+      },
+      {
+        "name": "Film of the change",
+        "light": "running",
+        "says": "Filming",
+        "took": null,
+        "files": []
+      }
+    ],
+    "can": [
+      "pause",
+      "drop"
+    ],
+    "details": {
+      "branch": "powercrew/12",
+      "pull": "https://github.com/example/paper-boats/pull/87"
+    }
+  },
+  "mac": {
+    "memory": "green",
+    "says": "The Mac is fine",
+    "accounts": [
+      {
+        "name": "claude",
+        "brand": "claude",
+        "short": 42,
+        "long": 18,
+        "says": "Working"
+      },
+      {
+        "name": "work",
+        "brand": "codex",
+        "short": null,
+        "long": 91,
+        "says": "Full until Sunday at 15:40"
+      }
+    ],
+    "devices": [
+      {
+        "id": 1,
+        "name": "iPhone",
+        "seen": 1798770110,
+        "this": true
+      }
+    ]
+  }
+}

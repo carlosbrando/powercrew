@@ -1,0 +1,89 @@
+# How Powercrew works on "Paper Boats", a made-up game in Unity. The file goes in the folder of the project, and only the
+# one on main counts.
+version = 1
+
+[project]
+name = "Paper Boats"
+main = "main"
+play = "iphone" # the step behind the button Play
+
+[files]
+# These decide what runs on this computer. A change to one of them runs nothing before you agree.
+guarded = ["powercrew.toml", "tools/**", ".github/**", "Packages/**"]
+
+# Folders that are kept from step to step, each with a Library of its own.
+[places.unity]
+unity = true # an Editor stays open there, with the right version compiled
+large = ["Assets/**"]
+keep = ["Library/", "Temp/", "Logs/", "UserSettings/"]
+
+[places.phone]
+unity = true
+large = ["Assets/**"]
+keep = ["Library/", "Temp/", "Logs/", "UserSettings/"]
+
+# Blender needs the real files of its folder, and no Unity.
+[places.art]
+large = ["Art/**", "Assets/Boats/**"]
+
+[steps.rules]
+says = "Rules of the game, without Unity"
+run = ["dotnet", "test", "Rules.Tests"]
+agents = true
+limit = "10m"
+
+[steps.play-tests]
+says = "Tests in Play Mode"
+place = "unity"
+tests = "PlayMode"
+agents = true
+args = { only = "[A-Za-z0-9_.]+" }
+limit = "30m"
+
+[steps.hull]
+says = "Shape the boats in Blender"
+run = ["blender", "-b", "Art/boats.blend", "--python", "tools/boats.py"]
+place = "art"
+kind = "blender"
+agents = true
+commits = ["Assets/Boats/Boats.fbx"]
+limit = "15m"
+
+[steps.pond]
+says = "Build the pond again"
+run = ["tools/pond"]
+place = "unity"
+agents = true
+commits = ["Assets/Scenes/Pond.unity"]
+
+[steps.film]
+says = "Film of the change"
+run = ["tools/film", "{out}"]
+place = "unity"
+when = ["Assets/**"]
+shows = ["*.mp4", "*.jpg"]
+limit = "5m"
+
+[steps.iphone]
+says = "Install on the iPhone"
+run = ["tools/iphone"]
+place = "phone"
+kind = "iphone"
+exits = { 3 = "owner" } # the phone is locked
+
+# A scene that a program writes is never joined. It is written again.
+[made.pond]
+files = ["Assets/Scenes/Pond.unity"]
+from = ["Assets/Code/Pond/**"]
+by = "pond"
+
+[tests]
+choose = ["tools/choose-tests", "{from}", "{to}"]
+skip = ["Slow"]
+
+[request]
+checks = ["rules"]
+
+[land]
+checks = ["play-tests"]
+after = ["film"]

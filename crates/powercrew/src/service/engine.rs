@@ -370,6 +370,11 @@ impl Engine {
                 let answer = self.stop(now, job);
                 self.tell(conn, answer);
             }
+            #[cfg(feature = "crew")]
+            ToService::Crew { .. } => {
+                let message = self.lang.pick("the crew is off", "a equipe está desligada").to_owned();
+                self.tell(conn, ToClient::Failed { message });
+            }
         }
         self.decide(now);
     }

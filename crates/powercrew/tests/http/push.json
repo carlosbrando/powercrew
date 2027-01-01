@@ -1,0 +1,10 @@
+{
+  "web_push": 8030,
+  "app_badge": 1,
+  "notification": {
+    "title": "Reeds slow the boats: I need you",
+    "body": "Should a boat sink when it touches the reeds?",
+    "lang": "en",
+    "navigate": "https://mac.example.ts.net/#/r/14"
+  }
+}

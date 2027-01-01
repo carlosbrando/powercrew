@@ -1,0 +1,24 @@
+{
+  "now": 1798760001,
+  "app": {
+    "version": "0.2.0",
+    "lang": "pt",
+    "key": "BMadeUpKey"
+  },
+  "projects": [],
+  "requests": [],
+  "request": null,
+  "mac": {
+    "memory": "yellow",
+    "says": "O Mac está com pouca memória",
+    "accounts": [],
+    "devices": [
+      {
+        "id": 1,
+        "name": "iPhone",
+        "seen": 1798760000,
+        "this": true
+      }
+    ]
+  }
+}

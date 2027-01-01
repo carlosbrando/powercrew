@@ -9,9 +9,14 @@ decides who may start. `powercrew run -- <command>` waits for a turn, runs the c
   arguments, so every rule can be tested and simulated.
 - `crates/host`: reads the machine and sends signals. `macos.rs` and `linux.rs` offer the same functions.
 - `crates/powercrew`: the one program, which is the command, the service, the shims and the hook.
+- `crates/core/src/crew` and `crates/powercrew/src/crew`: the crew, which carries out requests from the phone with agents.
+  It is being built behind the cargo feature `crew`, which is off. See below.
+- `examples/`: projects that show how to write a `powercrew.toml`. The tests read them.
 - `install.sh` and `.github/`: how it reaches people. `tests/` has the tests of the shell scripts.
 
-Everything the program keeps is in one folder, `~/.powercrew` (`POWERCREW_HOME` overrides it). See `paths.rs`.
+Everything the program keeps is in one folder, `~/.powercrew` (`POWERCREW_HOME` overrides it). See `paths.rs`. Only the
+clones and the working folders of the crew are elsewhere, in `~/Powercrew` or where the settings say, so that agents can
+be kept out of `~/.powercrew`.
 
 ## Check your work
 
@@ -34,6 +39,10 @@ CC_aarch64_apple_darwin=true AR_aarch64_apple_darwin=true CARGO_TARGET_DIR=targe
     cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
 ```
 
+Everything has to pass twice, without the crew and with it: add `--features crew` to `cargo clippy` and `cargo test`. A
+part of the crew that is not written yet has `#![expect(clippy::todo, unused_variables, …)]` at the top of its file. When
+the last `todo!()` is gone, the compiler asks you to remove that line.
+
 `cargo test --workspace -- --ignored` installs a real LaunchAgent. Leave it to CI.
 
 ## House rules
@@ -43,7 +52,9 @@ CC_aarch64_apple_darwin=true AR_aarch64_apple_darwin=true CARGO_TARGET_DIR=targe
 - A new dependency needs a good reason, and a licence that `deny.toml` allows.
 - Everything said to people goes through `lang.pick("english", "português")` in `text.rs`: short, concrete sentences
   that somebody who does not program understands. Command names and settings stay in English.
-- Never print, log or store command arguments, prompts, account names, tokens or full project paths.
+- Never print, log or store command arguments, prompts, account names, tokens or full project paths. There is one
+  exception: `crew.db` and the files of the crew keep what the owner asked for, the names that the owner gave to the
+  accounts, and the folders of the projects. They are closed to other users and to agents, and nothing in them is logged.
 - A mistake in the settings, or a service that is away, must never keep somebody from working.
 - Only signal processes that were started through Powercrew, and check that the number was not reused.
 

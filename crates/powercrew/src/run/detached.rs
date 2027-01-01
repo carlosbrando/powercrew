@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,13 +27,13 @@ const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 const LENGTH: usize = 120;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct Record {
-    watcher: ProcId,
-    code: Option<i32>,
+pub struct Record {
+    pub watcher: ProcId,
+    pub code: Option<i32>,
 }
 
 impl Record {
-    fn read(path: &Path) -> Option<Record> {
+    pub fn read(path: &Path) -> Option<Record> {
         serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
     }
 
@@ -45,12 +45,12 @@ impl Record {
         File::options().write(true).open(path)?.write_all(self.text()?.as_bytes())
     }
 
-    fn is_watched(&self) -> bool {
+    pub fn is_watched(&self) -> bool {
         proc_id(self.watcher.pid) == Some(self.watcher)
     }
 }
 
-fn file(home: &Home, name: &str, extension: &str) -> Result<PathBuf> {
+pub fn file(home: &Home, name: &str, extension: &str) -> Result<PathBuf> {
     // The name becomes part of a path.
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!(
@@ -85,8 +85,21 @@ pub fn start(home: &Home, lang: Lang, args: &RunArgs) -> Result<i32> {
     if args.quiet {
         command.arg("--quiet");
     }
+    if args.joins {
+        command.arg("--joins");
+    }
     command.arg("--").args(&args.command);
     command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    launch(home, lang, &name, command)?;
+    println!("{name}");
+    let alone = lang.pick("it goes on by itself. For the result:", "continua sozinho. Para ver o resultado:");
+    text::say(format!("{alone} `powercrew wait {name}`"));
+    Ok(0)
+}
+
+/// Starts `powercrew run --record <name>` on its own, and comes back when it has written its record. What it says when it
+/// cannot start is in its log.
+pub fn launch(home: &Home, lang: Lang, name: &str, mut command: Command) -> Result<Child> {
     // SAFETY: `setsid` is safe to call between fork and exec.
     unsafe {
         command.pre_exec(|| {
@@ -95,11 +108,11 @@ pub fn start(home: &Home, lang: Lang, args: &RunArgs) -> Result<i32> {
         });
     }
     let mut child = command.spawn().context("cannot start the job")?;
-    let path = file(home, &name, "json")?;
+    let path = file(home, name, "json")?;
     // From here on the job speaks for itself.
     while !path.exists() {
         if child.try_wait()?.is_some() && !path.exists() {
-            let said = fs::read_to_string(file(home, &name, "log")?).unwrap_or_default();
+            let said = fs::read_to_string(file(home, name, "log")?).unwrap_or_default();
             match said.trim_end() {
                 "" => bail!(
                     "{}",
@@ -113,10 +126,7 @@ pub fn start(home: &Home, lang: Lang, args: &RunArgs) -> Result<i32> {
         }
         sleep(Duration::from_millis(20));
     }
-    println!("{name}");
-    let alone = lang.pick("it goes on by itself. For the result:", "continua sozinho. Para ver o resultado:");
-    text::say(format!("{alone} `powercrew wait {name}`"));
-    Ok(0)
+    Ok(child)
 }
 
 /// Runs the job and writes its result down.

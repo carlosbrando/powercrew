@@ -19,6 +19,9 @@ use powercrew_core::units::GB;
 
 #[path = "end_to_end/connect.rs"]
 mod connect;
+#[cfg(feature = "crew")]
+#[path = "end_to_end/crew.rs"]
+mod crew;
 #[path = "end_to_end/people.rs"]
 mod people;
 #[path = "end_to_end/run.rs"]

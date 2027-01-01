@@ -1,0 +1,34 @@
+# How Powercrew works on "Word Count", a made-up program in Rust. The file goes in the folder of the project, and only the
+# one on main counts.
+version = 1
+
+[project]
+name = "Word Count"
+
+[files]
+# These decide what runs on this computer. A change to one of them runs nothing before you agree.
+guarded = ["powercrew.toml", "build.rs", ".github/**", "Cargo.toml"]
+
+[steps.style]
+says = "Style"
+run = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+agents = true
+limit = "10m"
+
+[steps.tests]
+says = "Tests"
+run = ["cargo", "test"]
+agents = true
+limit = "20m"
+
+[steps.one-test]
+says = "One test, by its name"
+run = ["cargo", "test", "{name}"]
+agents = true
+args = { name = "[a-z0-9_:]+" }
+limit = "20m"
+
+[request]
+checks = ["style", "tests"]
+# What `cargo` needs when a change brings a new package.
+hosts = ["static.crates.io", "index.crates.io"]

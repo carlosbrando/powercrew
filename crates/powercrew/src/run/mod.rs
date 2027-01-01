@@ -52,12 +52,13 @@ pub struct Ask {
     quiet: bool,
     /// The name of a detached job.
     record: Option<String>,
+    joins: bool,
 }
 
 impl Ask {
     pub fn from_shim(program: OsString, args: Vec<OsString>) -> Ask {
         let priority = Priority::default();
-        Ask { program, args, kind: None, priority, memory: None, wait: None, quiet: false, record: None }
+        Ask { program, args, kind: None, priority, memory: None, wait: None, quiet: false, record: None, joins: false }
     }
 }
 
@@ -93,6 +94,7 @@ pub fn command(home: &Home, settings: &Settings, lang: Lang, args: RunArgs) -> R
         wait: args.wait,
         quiet: args.quiet,
         record: args.record.clone(),
+        joins: args.joins,
     };
     match args.record {
         Some(name) => detached::record(home, &name, || start(home, settings, lang, ask)),
@@ -120,7 +122,7 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let class = classify::command(&kinds, &typed, &words);
     let tool = classify::spelled(&typed, &words);
-    if class == Class::Agent && ask.kind.as_deref().is_none_or(|kind| kind == AGENT) {
+    if ask.kind.as_deref().map_or(class == Class::Agent, |kind| kind == AGENT) {
         if ask.record.is_none() {
             return gate::open(home, lang, tool, &program, &ask.args);
         }
@@ -136,6 +138,7 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
         }
         _ => (None, None, false),
     };
+    let joins = joins || ask.joins;
     let unknown = ask.kind.as_deref().filter(|kind| !kinds.contains(kind));
     if let Some(kind) = unknown
         && settings.were_read(&folder)

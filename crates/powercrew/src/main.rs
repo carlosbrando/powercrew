@@ -2,6 +2,8 @@
 
 mod client;
 mod connect;
+#[cfg(feature = "crew")]
+mod crew;
 mod doctor;
 mod gate;
 mod hook;
@@ -120,6 +122,9 @@ enum Command {
     /// Answers the hook of an agent
     #[command(hide = true)]
     Hook { agent: String },
+    #[cfg(feature = "crew")]
+    #[command(flatten)]
+    Crew(crew::commands::Command),
 }
 
 #[derive(clap::Args)]
@@ -145,6 +150,9 @@ struct RunArgs {
     /// The name under which a detached job writes its result
     #[arg(long, hide = true)]
     record: Option<String>,
+    /// It works in the Editor that has the project open, when there is one
+    #[arg(long, hide = true)]
+    joins: bool,
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<OsString>,
 }
@@ -275,11 +283,17 @@ fn command(command: Command) -> Result<i32> {
         Command::Service(ServiceCommand::Stop) => launchd::stop(&home, lang),
         Command::Service(ServiceCommand::Status) => launchd::status(&home, lang),
         Command::Hook { .. } => unreachable!("answered above"),
+        #[cfg(feature = "crew")]
+        Command::Crew(command) => crew::commands::command(&home, lang, command),
     }
 }
 
 /// Whether it touches what the person keeps or the service of the person. The other commands work for anybody.
 fn is_for_the_owner(command: &Command) -> bool {
+    #[cfg(feature = "crew")]
+    if let Command::Crew(command) = command {
+        return command.is_for_the_owner();
+    }
     matches!(
         command,
         Command::Mode { .. }

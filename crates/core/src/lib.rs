@@ -4,6 +4,8 @@
 //! decisions go out as values, so every rule can be tested, simulated and replayed.
 
 pub mod classify;
+#[cfg(feature = "crew")]
+pub mod crew;
 pub mod governor;
 pub mod kinds;
 pub mod pressure;

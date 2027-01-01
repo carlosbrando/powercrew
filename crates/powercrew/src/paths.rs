@@ -174,6 +174,12 @@ fn is_written_by_us(part: &str, name: &str) -> bool {
         ("shims", name) => name == COMMAND || SHIMS.contains(&name) || AGENTS.contains(&name),
         ("sessions", name) => name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '-'),
         ("jobs", name) => name.starts_with("job-"),
+        #[cfg(feature = "crew")]
+        ("", "crew.db" | "crew.db-wal" | "crew.db-shm" | "crew" | "accounts" | "push.key") => true,
+        #[cfg(feature = "crew")]
+        ("crew", "rounds" | "steps" | "files") => true,
+        #[cfg(feature = "crew")]
+        ("accounts", name) => name.starts_with("claude-") || name.starts_with("codex-"),
         // The digest of a path and the name of the file.
         ("backups", name) => name.get(12..13) == Some("-"),
         // `powercrew update` empties it by itself.
@@ -309,5 +315,21 @@ mod tests {
         fs::create_dir(root.join("bin")).unwrap();
         std::os::unix::fs::symlink("../versions/1.0.0/powercrew", root.join("bin/powercrew")).unwrap();
         assert_eq!(home_of_installed(&root.join("bin/powercrew")), Some(root));
+    }
+
+    #[cfg(feature = "crew")]
+    #[test]
+    fn what_the_crew_keeps_is_ours_and_what_it_does_not_know_is_not() {
+        let place = tempfile::tempdir().unwrap();
+        let home = Home::at(place.path());
+        for folder in ["crew/rounds", "crew/steps", "crew/files", "accounts/claude-work", "accounts/codex-work"] {
+            fs::create_dir_all(home.folder().join(folder)).unwrap();
+        }
+        for file in ["crew.db", "crew.db-wal", "crew.db-shm", "push.key"] {
+            fs::write(home.folder().join(file), "").unwrap();
+        }
+        assert_eq!(home.stranger().unwrap(), None);
+        fs::write(home.folder().join("crew/notes.txt"), "").unwrap();
+        assert!(home.stranger().unwrap().is_some());
     }
 }

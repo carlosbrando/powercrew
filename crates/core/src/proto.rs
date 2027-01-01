@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Millis;
+#[cfg(feature = "crew")]
+use crate::crew::tools::{FromCrew, ToCrew};
 use crate::governor::{Block, EndWhy, JobId, Limits, Mode};
 use crate::kinds::Priority;
 use crate::pressure::{Color, Reading};
@@ -115,6 +117,11 @@ pub enum ToService {
     Stop {
         job: JobId,
     },
+    /// For the crew, which answers when it knows.
+    #[cfg(feature = "crew")]
+    Crew {
+        ask: ToCrew,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,6 +158,10 @@ pub enum ToClient {
     Beat,
     Picture(Box<Picture>),
     Report(Box<Report>),
+    #[cfg(feature = "crew")]
+    Crew {
+        answer: FromCrew,
+    },
     Done,
     /// The job that ends because of a `Stop`, which can be one around the one that was named.
     Ending {

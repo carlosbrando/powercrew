@@ -471,8 +471,6 @@ fn signals_that_do_not_ask_to_stop_reach_the_command() {
     for (before, number) in [libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2].into_iter().enumerate() {
         signal(job.id(), number);
         world.until("it is heard", |world| lines(world, "log") > before);
-        // The bash of macOS runs a trap twice when another signal comes before the trap is over.
-        sleep(Duration::from_millis(300));
     }
     fs::write(world.path("over"), "").unwrap();
     assert_eq!(code(&job.end()), 3);
@@ -548,4 +546,33 @@ fn a_quiet_detached_job_has_only_its_own_output() {
     fs::write(world.path("over"), "").unwrap();
     assert_eq!(code(&first.end()), 0);
     assert_eq!(text(&wait_for(&world, &name).stdout), "done\n");
+}
+
+#[test]
+fn any_program_can_be_an_agent_when_it_is_said() {
+    let world = World::started("mode = \"queue\"");
+    fs::create_dir(world.root.join("h/jobs")).unwrap();
+    let record = |name: &str, script: &str| {
+        let args = ["run", "--record", name, "--kind", "agent", "--", "sh", "-c", script];
+        world.command(&args).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let first = record("job-1", "while [ ! -e over ]; do sleep 0.05; done; exit 3");
+    world.until("it runs as an agent", |world| world.jobs().iter().any(|job| job.agent && job.label == "sh"));
+    let second = record("job-2", "true").wait_with_output().unwrap();
+    assert_eq!(code(&second), 75, "one agent is open and no more may be: {}", text(&second.stderr));
+    fs::write(world.path("over"), "").unwrap();
+    assert_eq!(code(&first.wait_with_output().unwrap()), 3);
+}
+
+#[test]
+fn a_script_that_says_so_works_in_the_open_editor() {
+    let (world, _) = with_warm_editor("");
+    let run = |more: &[&str]| {
+        let args = [&["--kind", "unity", "--wait", "500ms"], more, &["--", "sh", "-c", "echo ran"]].concat();
+        let out = world.run(&args);
+        (code(&out), text(&out.stdout))
+    };
+    assert_eq!(run(&[]).0, 75, "another one would need the project for itself");
+    assert_eq!(run(&["--joins"]), (0, "ran\n".to_owned()));
+    signal(pid_in(&world.path("unity.pid")).unwrap(), libc::SIGTERM);
 }
