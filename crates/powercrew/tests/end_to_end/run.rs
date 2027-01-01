@@ -471,6 +471,8 @@ fn signals_that_do_not_ask_to_stop_reach_the_command() {
     for (before, number) in [libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2].into_iter().enumerate() {
         signal(job.id(), number);
         world.until("it is heard", |world| lines(world, "log") > before);
+        // The bash of macOS runs a trap twice when another signal comes before the trap is over.
+        sleep(Duration::from_millis(300));
     }
     fs::write(world.path("over"), "").unwrap();
     assert_eq!(code(&job.end()), 3);
