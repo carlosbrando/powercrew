@@ -788,7 +788,8 @@ impl Terminal {
     fn new(world: &World, line: &str) -> Terminal {
         let program = Path::new("/usr/bin/script");
         let mut command = if cfg!(target_os = "macos") {
-            world.program(program, &["-q", "/dev/null", "sh", "-c", line])
+            // This `script` answers 2 when a program ends by Ctrl-C. A shell that survives it answers 130.
+            world.program(program, &["-q", "/dev/null", "sh", "-c", &format!("trap : INT; {line}; exit $?")])
         } else {
             world.program(program, &["-qec", line, "/dev/null"])
         };
@@ -893,8 +894,8 @@ fn a_repository_gives_no_orders_to_the_terminal() {
     let game = world.path("ga\u{1b}[2Jme");
     fs::create_dir_all(game.join(".git")).unwrap();
     fs::write(game.join("powercrew.toml"), "[kinds.x]\nmemory = \"\u{1b}]0;hello").unwrap();
-    symlink("/bin/sleep", game.join("ba\u{1b}[31mke")).unwrap();
-    let mut first = world.command(&["run", "--kind", "slow", "--", "./ba\u{1b}[31mke", "60"]);
+    world.fake("work/ga\u{1b}[2Jme/ba\u{1b}[31mke", "exec sleep 60");
+    let mut first = world.command(&["run", "--kind", "slow", "--", "./ba\u{1b}[31mke"]);
     let first = Job(Some(first.current_dir(&game).stderr(Stdio::piped()).spawn().unwrap()));
     world.until("it runs", |world| world.jobs().iter().any(|job| job.state == Doing::Running));
 

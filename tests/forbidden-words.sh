@@ -12,8 +12,7 @@ cd "$place/repository"
 # commit MESSAGE [AUTHOR]
 commit() {
     git add -A
-    git -c user.name="${2:-Somebody}" -c user.email=somebody@example.com -c commit.gpgsign=false \
-        commit -q --allow-empty -m "$1"
+    git -c user.name="${2:-Somebody}" commit -q --allow-empty -m "$1"
 }
 
 look() { FORBIDDEN_WORDS=$words "$script" "$@" >"$said" 2>&1; }
@@ -31,6 +30,10 @@ finds() {
 }
 
 git init -q .
+# A computer without a name for git refuses to merge.
+git config user.name Somebody
+git config user.email somebody@example.com
+git config commit.gpgsign false
 printf 'one\ntwo\n' >notes.txt
 commit "Start"
 commit "More"

@@ -61,11 +61,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
       # They install a real background service, so they only run here and never on somebody's Mac by accident.
       - name: Tests that change the Mac
         if: runner.os == 'macOS'
-        run: cargo test --locked --workspace -- --ignored
+        run: cargo test --locked --workspace --no-fail-fast -- --ignored
 
   installer:
     name: Installer (${{ matrix.os }})
