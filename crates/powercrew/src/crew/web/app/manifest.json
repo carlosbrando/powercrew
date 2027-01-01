@@ -1,1 +1,9 @@
-{ "name": "Powercrew", "short_name": "Powercrew", "start_url": "/", "scope": "/", "display": "standalone" }
+{
+  "name": "Powercrew",
+  "short_name": "Powercrew",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f2f2f7",
+  "icons": [{ "src": "/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }]
+}
