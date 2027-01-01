@@ -56,8 +56,8 @@ One step at a time. Each has a way back.
 | `claude` and `codex` do not open when memory is short | `powercrew connect agents` | `powercrew disconnect agents` |
 
 `connect shell` covers zsh, bash and fish, and makes `powercrew` itself findable there. `connect claude` turns it on too,
-because that is where the commands wait. The text of your commands does not change, so your permission rules and your
-aliases keep working. Close and reopen your terminals and agents after either of them.
+because that is where the commands wait. Your permission rules and your aliases keep working. Close and reopen your
+terminals and agents after either of them.
 
 `powercrew off` lets everything go at once, and `powercrew uninstall` puts the computer back as it was.
 
@@ -105,6 +105,10 @@ memory = "5GB"
 needs = ["gpu"]
 repeatable = true         # it may be ended and run again
 ```
+
+`powercrew run -- tools/bake` then knows what it needs. Claude Code sends a command written with a path, such as this one,
+through Powercrew by itself in the modes where it does not ask about commands. A plain name, such as `make`, only waits
+with `powercrew run --` in front.
 
 ## Privacy
 

@@ -478,6 +478,13 @@ impl Governor {
         }
     }
 
+    /// Keeps a number for a job that runs already and did not present itself yet, so that it is smaller than the number
+    /// of whoever runs inside of it.
+    pub fn reserve(&mut self) -> JobId {
+        self.next += 1;
+        self.next - 1
+    }
+
     /// Asks for a turn. The answer comes from the next `decide`.
     pub fn enter(&mut self, now: Millis, request: Request) -> JobId {
         let same = |job: &&Job| {
@@ -499,7 +506,8 @@ impl Governor {
     /// Takes in a job that is already running: found under an agent, or presented by a client after the service
     /// restarted. `id` is the number it had, when it had one.
     pub fn take_in(&mut self, now: Millis, id: Option<JobId>, request: Request, adopted: bool) -> JobId {
-        let id = id.filter(|id| !self.jobs.contains_key(id)).unwrap_or(self.next);
+        let is_free = |id: &JobId| !self.jobs.contains_key(id) && request.parent.is_none_or(|parent| parent < *id);
+        let id = id.filter(is_free).unwrap_or(self.next);
         self.next = self.next.max(id + 1);
         let mut job = new_job(id, request, State::Running, now);
         job.started = Some(now);
@@ -531,7 +539,23 @@ impl Governor {
 
     /// The job is over.
     pub fn finish(&mut self, id: JobId) -> Option<Job> {
-        self.jobs.remove(&id)
+        let job = self.jobs.remove(&id)?;
+        self.hand_over(id, job.request.parent);
+        Some(job)
+    }
+
+    /// What a job leaves running belongs to the one around it, which may be waiting for it and hold what it needs.
+    pub fn hand_over(&mut self, id: JobId, parent: Option<JobId>) {
+        for job in self.jobs.values_mut().filter(|job| job.request.parent == Some(id)) {
+            job.request.parent = parent;
+        }
+    }
+
+    /// It turned out that doing it again is not harmless.
+    pub fn cannot_be_repeated(&mut self, id: JobId) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.request.repeatable = false;
+        }
     }
 
     /// The command is over but left a process behind that keeps its turn.

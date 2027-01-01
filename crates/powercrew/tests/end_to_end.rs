@@ -424,6 +424,7 @@ fn off_works_whatever_the_settings_file_looks_like() {
     assert!(said.contains("config.toml has a mistake in line 1: ") && !said.contains("secret"), "{said}");
     world.until("it goes on", |_| !is_stopped(pid));
     assert_eq!(world.look().unwrap().mode, Mode::Off);
+    assert!(said.contains("write `mode = \"off\"` in it too"), "the file counts again once it is corrected: {said}");
     assert_eq!(fs::read_to_string(file).unwrap(), "mode = \"secret", "it is for the owner to correct");
     assert_eq!(code(&job.end()), 0);
 }

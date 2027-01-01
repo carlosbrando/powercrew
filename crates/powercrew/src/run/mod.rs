@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::paths::Home;
 use crate::settings::Settings;
 use crate::text::{Lang, plain};
-use crate::{RunArgs, client, gate, hook, shim};
+use crate::{RunArgs, client, gate, patience, shim};
 use streams::{Output, has_input};
 
 /// "Did not run; try again later", as in `sysexits.h`.
@@ -77,9 +77,6 @@ struct Work {
     quiet: bool,
     /// Somebody has to stay until the end to write the result down.
     recorded: bool,
-    output: Output,
-    /// The process that watches the job around this work.
-    parent: Option<i32>,
 }
 
 pub fn command(home: &Home, settings: &Settings, lang: Lang, args: RunArgs) -> Result<i32> {
@@ -110,7 +107,7 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let program = Path::new(&typed)
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| SHIMS.contains(name) || classify::AGENTS.contains(name))
+        .filter(|name| classify::listed(name).is_some())
         .filter(|name| *name == typed || shim::is_us(Path::new(&typed)))
         .and_then(|name| shim::real_program(home, name))
         .unwrap_or_else(|| ask.program.clone().into());
@@ -122,12 +119,12 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let words: Vec<String> = ask.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let class = classify::command(&kinds, &typed, &words);
+    let tool = classify::spelled(&typed, &words);
     if class == Class::Agent && ask.kind.as_deref().is_none_or(|kind| kind == AGENT) {
-        let name = Path::new(&typed).file_name().unwrap_or_default().to_string_lossy().into_owned();
         if ask.record.is_none() {
-            return gate::open(home, lang, &name, &program, &ask.args);
+            return gate::open(home, lang, tool, &program, &ask.args);
         }
-        let enter = Enter { name: ask.record.clone(), ..gate::enter(&name) };
+        let enter = Enter { name: ask.record.clone(), ..gate::enter(tool) };
         return supervisor::run(home, lang, &Work { asks: true, ..unheld(program, ask, enter) });
     }
     let (found, given_project, joins) = match class {
@@ -151,23 +148,20 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let is_unknown = unknown.is_some();
     let name = ask.kind.or(found).unwrap_or_else(|| OTHER.to_owned());
     let kind = if is_unknown { &careful } else { kinds.get(&name) };
-    let is_unity = Path::new(&typed).ends_with("unity");
-    let given_project = given_project.or_else(|| unity_project().filter(|_| is_unity));
+    let given_project = given_project.or_else(|| unity_project().filter(|_| tool == "unity"));
     let project = project_folder(&folder, given_project.as_deref());
     let light = !kind.heavy;
     // Unless it has a kind of its own, whose settings say whether it can be repeated.
-    let is_theirs = Path::new(&typed).ends_with(&name) && classify::runs_their_program(&typed, &words);
-    let output = Output::look();
-    let parent = parent_job();
+    let is_theirs = tool == name && classify::runs_their_program(tool, &words);
     let enter = Enter {
-        label: label(&typed, &words),
+        label: label(tool, &words),
         priority: ask.priority,
-        parent: parent.map(|(job, _)| job),
+        around: around(),
         memory: if light { Some(0) } else { ask.memory },
         starting_memory: Some(kind.memory),
         disk: Some(if light { 0 } else { kind.disk }),
         needs: Some(if light { Vec::new() } else { kind.needs.clone() }),
-        repeatable: Some(kind.repeatable && !is_theirs && !has_input() && output.can_be_repeated()),
+        repeatable: Some(kind.repeatable && !is_theirs && !has_input() && Output::look().can_be_repeated()),
         ticket: Some(ticket(&name, &folder, &ask.program, &ask.args)),
         project: Some(project.to_string_lossy().into_owned()),
         kind: name,
@@ -178,7 +172,7 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let wait = match ask.wait {
         Some(Millis::MAX) => None,
         Some(wait) => Some(wait),
-        None => (is_agent_shell() && !hook::is_patient(home)).then(|| settings.waits.agent()),
+        None => (is_agent_shell() && !patience::is_patient(home, tool, &words)).then(|| settings.waits.agent()),
     };
     let work = Work {
         program,
@@ -190,8 +184,6 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
         never_waits: settings.mode == Mode::Observe,
         quiet: ask.quiet,
         recorded: ask.record.is_some(),
-        output,
-        parent: parent.map(|(_, watcher)| watcher),
     };
     supervisor::run(home, lang, &work)
 }
@@ -201,7 +193,7 @@ fn run_directly(home: &Home, lang: Lang, program: PathBuf, ask: Ask) -> Result<i
     if ask.record.is_none() {
         return Ok(shim::become_program(&program, &ask.args));
     }
-    supervisor::run(home, lang, &unheld(program, ask, Enter::default()))
+    supervisor::run(home, lang, &unheld(program, ask, Enter { around: around(), ..Enter::default() }))
 }
 
 /// A detached command that is not held by anything.
@@ -216,8 +208,6 @@ fn unheld(program: PathBuf, ask: Ask, enter: Enter) -> Work {
         never_waits: true,
         quiet: ask.quiet,
         recorded: true,
-        output: Output::look(),
-        parent: None,
     }
 }
 
@@ -243,8 +233,8 @@ fn is_agent_shell() -> bool {
 
 /// The program and its verb. The rest of the arguments can be private, and so is everything about a program that we
 /// do not know.
-fn label(typed: &str, words: &[&str]) -> String {
-    let program = &plain(typed.rsplit('/').next().unwrap_or(typed));
+fn label(tool: &str, words: &[&str]) -> String {
+    let program = &plain(tool);
     let verb = words.iter().find(|word| !word.starts_with(['-', '+']));
     match verb {
         Some(verb)
@@ -283,15 +273,26 @@ pub fn proc_id(pid: i32) -> Option<ProcId> {
     powercrew_host::process(pid).map(|process| ProcId { pid, start: process.start })
 }
 
-/// The job this process runs inside of, and the process that watches it. A variable can outlive its job, so the
-/// watcher has to be alive and above us.
-pub fn parent_job() -> Option<(JobId, i32)> {
-    let value = env::var(JOB_VARIABLE).ok()?;
-    let (job, pid) = value.split_once('.')?;
-    let (job, pid): (JobId, i32) = (job.parse().ok()?, pid.parse().ok()?);
-    let tree = powercrew_host::Tree::read().ok()?;
-    let above = tree.ancestors(std::process::id() as i32).any(|process| process.pid == pid);
-    above.then_some((job, pid))
+/// The processes that watch the jobs around this one, the nearest first. A variable can outlive a job, and then another
+/// process can have the same number, so only those count that are still there.
+pub fn around() -> Vec<ProcId> {
+    watchers(&env::var(JOB_VARIABLE).unwrap_or_default())
+}
+
+fn watchers(text: &str) -> Vec<ProcId> {
+    let read = |text: &str| {
+        let (pid, start) = text.split_once('.')?;
+        Some(ProcId { pid: pid.parse().ok()?, start: start.parse().ok()? })
+    };
+    let (_, watchers) = text.split_once('.').unwrap_or_default();
+    watchers.split(',').filter_map(read).filter(|watcher| proc_id(watcher.pid) == Some(*watcher)).collect()
+}
+
+/// What the variable says to a command that runs in this job.
+fn in_job(job: JobId, around: &[ProcId]) -> String {
+    let me = proc_id(std::process::id() as i32);
+    let watchers = me.iter().chain(around).map(|watcher| format!("{}.{}", watcher.pid, watcher.start));
+    format!("{job}.{}", watchers.collect::<Vec<_>>().join(","))
 }
 
 #[cfg(test)]
@@ -301,11 +302,25 @@ mod tests {
     #[test]
     fn labels_never_show_arguments() {
         assert_eq!(label("dotnet", &["test", "--filter", "Secret"]), "dotnet test");
-        assert_eq!(label("/usr/bin/cargo", &["+nightly", "--quiet", "build"]), "cargo build");
+        assert_eq!(label("cargo", &["+nightly", "--quiet", "build"]), "cargo build");
         assert_eq!(label("unity", &["/games/one"]), "unity");
-        assert_eq!(label("tools/bake", &["secret"]), "bake");
+        assert_eq!(label("bake", &["secret"]), "bake");
         assert_eq!(label("xcodebuild", &["-scheme", "Secret"]), "xcodebuild");
-        assert_eq!(label("tools/ba\u{1b}[31mke", &[]), "ba?[31mke");
+        assert_eq!(label("ba\u{1b}[31mke", &[]), "ba?[31mke");
+    }
+
+    #[test]
+    fn the_variable_says_who_is_around_and_only_the_living_count() {
+        let me = proc_id(std::process::id() as i32).unwrap();
+        let other = proc_id(std::os::unix::process::parent_id() as i32).unwrap();
+        let text = in_job(3, &[other]);
+        assert_eq!(text, format!("3.{}.{},{}.{}", me.pid, me.start, other.pid, other.start));
+        assert_eq!(watchers(&text), [me, other]);
+        let reused = format!("3.{}.{},x,{}.{}", me.pid, me.start + 1, other.pid, other.start);
+        assert_eq!(watchers(&reused), [other]);
+        for text in ["", "3", "3.", "3.5", "x.y.z"] {
+            assert_eq!(watchers(text), []);
+        }
     }
 
     #[test]

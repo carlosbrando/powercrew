@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::time::SystemTime;
 
+use super::service::is_over_in;
 use super::*;
 
 fn lines(world: &World, name: &str) -> usize {
@@ -64,6 +65,46 @@ fn a_file_has_the_output_of_one_run_and_not_of_two() {
     let out = job.end();
     assert_eq!((code(&out), lines(&world, "runs")), (0, 2), "{}", text(&out.stderr));
     assert_eq!(fs::read_to_string(world.path("rows")).unwrap(), "head\nhalf\nwhole\n");
+}
+
+#[test]
+fn what_others_wrote_before_it_started_stays_in_the_file() {
+    let world = World::started("mode = \"full\"");
+    let first = world.job(&["--kind", "slow"], "echo > first; until [ -e over ]; do sleep 0.05; done");
+    world.until("the first runs", |world| world.path("first").exists());
+    let mut file = File::create(world.path("rows")).unwrap();
+    let mut command = world.command(&["run", "--kind", "slow", "--", "sh", "-c", HALF_FIRST]);
+    command.stdout(file.try_clone().unwrap()).stderr(Stdio::piped());
+    let job = Job(Some(command.spawn().unwrap()));
+    world.until("it is in line", |world| world.jobs().iter().any(|job| job.state == Doing::Waiting));
+    writeln!(file, "of another").unwrap();
+    fs::write(world.path("over"), "").unwrap();
+    assert_eq!(code(&is_over_in(10, first)), 0);
+    emergency(&world);
+    let out = is_over_in(20, job);
+    assert_eq!((code(&out), lines(&world, "runs")), (0, 2), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(world.path("rows")).unwrap(), "of another\nhalf\nwhole\n");
+}
+
+#[test]
+fn a_file_that_grew_behind_its_back_is_not_cut() {
+    let world = World::started("mode = \"full\"");
+    let _older = world.older_job();
+    let first = world.job(&["--kind", "slow"], "echo > first; until [ -e over ]; do sleep 0.05; done");
+    world.until("the first runs", |world| world.path("first").exists());
+    let mut command = world.command(&["run", "--kind", "slow", "--", "sh", "-c", HALF_FIRST]);
+    command.stdout(File::create(world.path("rows")).unwrap()).stderr(Stdio::piped());
+    let job = Job(Some(command.spawn().unwrap()));
+    world.until("it is in line", |world| world.jobs().iter().any(|job| job.state == Doing::Waiting));
+    // Through a door of its own, so that the place where the job will write stays where it was.
+    fs::write(world.path("rows"), "0123456789\n").unwrap();
+    fs::write(world.path("over"), "").unwrap();
+    assert_eq!(code(&is_over_in(10, first)), 0);
+    world.until("it runs", |world| lines(world, "runs") == 1 && world.jobs().iter().all(|job| job.used > 0));
+    world.memory(VERY_SHORT);
+    let out = is_over_in(20, job);
+    assert_eq!((code(&out), lines(&world, "runs")), (75, 1), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(world.path("rows")).unwrap(), "half\n56789\n");
 }
 
 #[test]
@@ -154,6 +195,63 @@ fn work_inside_work_is_asked_to_stop_once() {
     job.end();
     world.until("the inner one is over", |world| world.jobs().is_empty());
     assert_eq!(lines(&world, "log"), 1);
+}
+
+#[test]
+fn steps_of_different_scripts_take_turns_without_the_service() {
+    let script = |n| {
+        format!("echo > in.{n}; until [ -e go ]; do sleep 0.05; done; {POWERCREW} run --kind slow -- sh -c '{MARKED}'")
+    };
+    // Scripts that hold nothing: light ones, and those that had their turn before the service left.
+    for (kind, has_service) in [("small", false), ("other", true)] {
+        let mut world = World::new("mode = \"queue\"\n[kinds.small]\nheavy = false\n");
+        if has_service {
+            world.start();
+        }
+        let jobs: Vec<Job> = (0..3).map(|n| world.job(&["--kind", kind], &script(n))).collect();
+        world.until("all three run", |world| (0..3).all(|n| world.path(&format!("in.{n}")).exists()));
+        if has_service {
+            world.kill_service();
+        }
+        fs::write(world.path("go"), "").unwrap();
+        for job in jobs {
+            let out = is_over_in(20, job);
+            assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+        }
+        assert_eq!((lines(&world, "log"), most_at_once(&world)), (6, 1), "{kind}");
+    }
+}
+
+/// Asks a stopped process to end. The system does not say who it was: macOS never does for somebody who is stopped.
+#[allow(unused_variables, reason = "what it needs differs between the systems")]
+fn ask_without_a_name(pid: i32) {
+    #[cfg(target_os = "macos")]
+    signal(pid, libc::SIGTERM);
+    #[cfg(target_os = "linux")]
+    // SAFETY: an all-zero `siginfo_t` is valid, and the process is one that this test started.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        (info.si_signo, info.si_code) = (libc::SIGTERM, libc::SI_QUEUE);
+        assert_eq!(libc::syscall(libc::SYS_rt_sigqueueinfo, pid, libc::SIGTERM, &raw const info), 0);
+    }
+}
+
+#[test]
+fn work_inside_work_that_was_paused_hears_at_once_that_it_has_to_stop() {
+    let world = World::new("mode = \"queue\"");
+    fs::write(world.path("prog.sh"), COUNTS_REQUESTS).unwrap();
+    let inner = format!("sh -c 'echo $$ > inner.pid; exec {POWERCREW} run -- sh prog.sh'; exit $?");
+    let job = world.job(&[], &inner);
+    world.until("it runs", |world| world.path("ready").exists());
+    let inner = pid_in(&world.path("inner.pid")).unwrap();
+    signal(inner, libc::SIGSTOP);
+    world.until("it is stopped", |_| powercrew_host::process(inner).is_some_and(|process| process.stopped));
+    ask_without_a_name(inner);
+    signal(inner, libc::SIGCONT);
+    let since = Instant::now();
+    world.until("it heard it", |world| lines(world, "log") == 1);
+    assert!(since.elapsed() < Duration::from_secs(1), "after {:?}", since.elapsed());
+    assert_eq!((code(&is_over_in(20, job)), lines(&world, "log")), (3, 1));
 }
 
 #[test]

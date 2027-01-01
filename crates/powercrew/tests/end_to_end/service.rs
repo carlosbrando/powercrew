@@ -14,7 +14,7 @@ fn restart(world: &mut World) {
     world.start();
 }
 
-fn is_over_in(seconds: u64, mut job: Job) -> Output {
+pub fn is_over_in(seconds: u64, mut job: Job) -> Output {
     let start = Instant::now();
     while !job.is_over() {
         assert!(start.elapsed() < Duration::from_secs(seconds), "not over after {seconds} seconds");
@@ -82,6 +82,99 @@ fn work_that_began_without_the_service_is_one_family_when_it_returns() {
     assert_eq!(world.look().unwrap().committed / GB, 2);
     end(world.path("me.pid"));
     job.end();
+}
+
+/// Runs this in a script that holds the bench, with the service there all the time, never, or only when the script waits.
+/// `CLAUDE` is an agent that needs the bench too, after whoever opened it is gone.
+fn check_it_ends(script: &str) {
+    for service in ["there", "never", "late"] {
+        let mut world = World::new("mode = \"queue\"");
+        let claude = world.shim("claude", &format!("echo $$ > claude.pid; sleep 1; {}", slow("echo ran >> ran")));
+        if service != "never" {
+            world.start();
+        }
+        if service == "late" {
+            world.kill_service();
+        }
+        let script = script.replace("CLAUDE", &format!("{claude:?} -p x"));
+        let job =
+            world.job(&["--kind", "slow"], &format!("{script} > name; echo > waits; {POWERCREW} wait $(cat name)"));
+        world.until("the script waits", |world| world.path("waits").exists());
+        if service == "late" {
+            sleep(Duration::from_secs(2));
+            world.start();
+        }
+        let out = is_over_in(30, job);
+        assert_eq!((code(&out), lines(&world, "ran").len()), (0, 1), "{service}: {}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn a_script_can_wait_for_a_step_that_it_detached() {
+    check_it_ends(&slow("echo ran >> ran").replace(" run ", " run --detach "));
+}
+
+#[test]
+fn a_script_can_wait_for_an_agent_that_it_detached() {
+    check_it_ends(&format!("{POWERCREW} run --detach -- CLAUDE"));
+}
+
+#[test]
+fn a_script_can_wait_for_what_a_step_left_behind() {
+    check_it_ends(&format!("{POWERCREW} run -- sh -c '{POWERCREW} run --detach -- CLAUDE'"));
+}
+
+#[test]
+fn a_step_that_asks_before_its_script_is_known_belongs_to_it() {
+    let mut world = World::new("mode = \"queue\"");
+    let script = format!("echo > began; until [ -e go ]; do sleep 0.05; done; {}", slow("echo ran >> ran"));
+    let job = world.job(&["--kind", "slow"], &script);
+    world.until("the script runs without the service", |world| world.path("began").exists());
+    // It looks for the service once per second. Here it does not, until somebody else has the bench.
+    signal(job.id(), libc::SIGSTOP);
+    world.start();
+    let first = world.job(&["--kind", "slow"], "echo > first; until [ -e over ]; do sleep 0.05; done");
+    world.until("another has the bench", |world| world.path("first").exists());
+    fs::write(world.path("go"), "").unwrap();
+    world.until("the step is in line", |world| waiting(world) == 1);
+    signal(job.id(), libc::SIGCONT);
+    world.until("the script is known", |world| world.jobs().len() == 3 || world.path("ran").exists());
+    fs::write(world.path("over"), "").unwrap();
+    first.end();
+    let out = is_over_in(10, job);
+    assert_eq!((code(&out), lines(&world, "ran").len()), (0, 1), "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_script_that_never_says_that_it_is_there_holds_nobody_back() {
+    let mut world = World::new("mode = \"queue\"");
+    let script = format!("echo > began; until [ -e go ]; do sleep 0.05; done; {}", slow("echo ran >> ran"));
+    let job = world.job(&["--kind", "slow"], &script);
+    world.until("the script runs without the service", |world| world.path("began").exists());
+    signal(job.id(), libc::SIGSTOP);
+    world.start();
+    fs::write(world.path("go"), "").unwrap();
+    world.until("the step runs", |world| world.path("ran").exists());
+    signal(job.id(), libc::SIGCONT);
+    assert_eq!(code(&is_over_in(10, job)), 0);
+}
+
+#[test]
+fn a_place_is_kept_right_after_a_restart_too() {
+    let mut world = World::started("mode = \"queue\"");
+    let running = world.job(&["--kind", "slow"], "echo > runs; until [ -e over ]; do sleep 0.05; done");
+    world.until("one runs", |world| world.path("runs").exists());
+    restart(&mut world);
+    let first = |wait| world.job(&["--kind", "slow", "--wait", wait], "echo first >> order");
+    let out = first("1s").end();
+    assert!(code(&out) == 75 && text(&out.stderr).contains("place in line is kept"), "{}", text(&out.stderr));
+    let second = world.job(&["--kind", "slow"], "echo second >> order");
+    world.until("the second is in line", |world| waiting(world) == 1);
+    let first = first("forever");
+    world.until("both are in line", |world| waiting(world) == 2);
+    fs::write(world.path("over"), "").unwrap();
+    assert_eq!([running, first, second].map(|job| code(&is_over_in(10, job))), [0; 3]);
+    assert_eq!(lines(&world, "order"), ["first", "second"]);
 }
 
 /// Two that cannot run together, and what happens to the service while the first runs.

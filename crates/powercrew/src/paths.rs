@@ -95,7 +95,7 @@ impl Home {
         self.0.join("jobs")
     }
 
-    /// Empty files named after sessions of Claude Code, which the hook leaves for the commands that they start.
+    /// The marks that the hook of Claude Code leaves for the commands that may wait. See `patience.rs`.
     pub fn sessions(&self) -> PathBuf {
         self.0.join("sessions")
     }

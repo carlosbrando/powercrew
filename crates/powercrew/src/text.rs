@@ -245,12 +245,12 @@ pub fn not_written(lang: Lang, mode: Mode, error: &anyhow::Error) -> String {
     let mode = mode.name();
     lang.pick(
         format!(
-            "the mode is `{mode}` now. Only the settings file could not be changed, and the service reads it when it \
-             starts again: {error:#}"
+            "the mode is `{mode}` now. Only the settings file could not be changed, and what it says counts again as \
+             soon as it is corrected. So write `mode = \"{mode}\"` in it too: {error:#}"
         ),
         format!(
-            "o modo agora é `{mode}`. Só o arquivo de configuração não pôde ser mudado, e o serviço lê ele quando \
-             começa de novo: {error:#}"
+            "o modo agora é `{mode}`. Só o arquivo de configuração não pôde ser mudado, e volta a valer o que está \
+             nele assim que for corrigido. Por isso, escreva `mode = \"{mode}\"` nele também: {error:#}"
         ),
     )
 }

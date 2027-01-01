@@ -18,7 +18,9 @@ pub const OLDEST: u32 = 1;
 pub const HEARTBEAT: Millis = 5_000;
 pub const SILENCE: Millis = 30_000;
 
-/// The name of the variable that tells a job inside a job who its parent is: `<job>.<pid of the supervisor>`.
+/// The name of the variable that tells a command which jobs it runs inside of: `<job>.<pid>.<start>,<pid>.<start>`. The
+/// processes are those that watch these jobs, the nearest first. The number in front is the one of the nearest job, or 0
+/// when it began without the service. It is for people and scripts: a number can change, and a process cannot.
 pub const JOB_VARIABLE: &str = "POWERCREW_JOB";
 
 /// A process that cannot be confused with a later one that got the same number.
@@ -39,8 +41,8 @@ pub struct Enter {
     /// The folder of the project. It stays in the memory of the service and is never written down.
     pub project: Option<String>,
     pub priority: Priority,
-    /// Taken from `POWERCREW_JOB`.
-    pub parent: Option<JobId>,
+    /// The processes that watch the jobs around it, the nearest first, as in `POWERCREW_JOB`.
+    pub around: Vec<ProcId>,
     /// The owner's own figure, when given. It wins over what was learned.
     pub memory: Option<u64>,
     /// What to set aside while nothing was learned. It comes from the settings of the project, which only the caller
@@ -71,6 +73,8 @@ pub enum ToService {
     /// The command is running.
     Started {
         root: ProcId,
+        /// By now it is known where its output begins, and it may turn out that it cannot be taken back.
+        repeatable: bool,
     },
     /// The service came back and this job never stopped.
     Back {
@@ -148,6 +152,10 @@ pub enum ToClient {
     Picture(Box<Picture>),
     Report(Box<Report>),
     Done,
+    /// The job that ends because of a `Stop`, which can be one around the one that was named.
+    Ending {
+        job: JobId,
+    },
     Failed {
         message: String,
     },

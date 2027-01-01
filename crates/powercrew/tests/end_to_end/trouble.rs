@@ -5,6 +5,7 @@ use std::os::unix::net::UnixStream;
 
 use powercrew_core::proto::{Enter, PROTOCOL, ToClient, ToService};
 
+use super::service::is_over_in;
 use super::*;
 
 /// Runs until nobody is left and says how many were running at the same time.
@@ -154,6 +155,54 @@ fn what_the_owner_stops_does_not_come_back_either() {
     let out = job.end();
     assert_eq!((code(&out), runs(&world)), (130, 1));
     assert!(text(&out.stderr).contains("Do not run it again unless the owner asks"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn what_the_owner_stops_while_it_puts_its_work_away_does_not_come_back() {
+    let world = World::started("mode = \"full\"");
+    // The command leaves at once, and what it started takes its time.
+    let saves = "trap \"echo > saving; sleep 3; exit\" TERM; while :; do sleep 0.05; done";
+    let job = world.job(&["--kind", "slow"], &format!("echo x >> runs; sh -c '{saves}' & wait"));
+    world.until("it is seen", |world| runs(world) == 1 && world.jobs().iter().any(|job| job.used > 0));
+    sleep(Duration::from_secs(1));
+    world.memory(VERY_SHORT);
+    world.until("it puts its work away", |world| world.path("saving").exists());
+    sleep(Duration::from_millis(500));
+    let id = world.jobs()[0].id.to_string();
+    assert_eq!(code(&world.command(&["stop", &id]).output().unwrap()), 0);
+    world.memory(CALM);
+    let out = is_over_in(15, job);
+    assert_eq!((code(&out), runs(&world)), (130, 1), "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_stop_names_the_job_that_really_ends() {
+    let world = World::started("mode = \"queue\"");
+    let sleeps = |name: &str| format!("{POWERCREW} run -- sh -c 'echo $$ > {name}.pid; exec sleep 60'");
+    let claude = world.shim("claude", "echo $$ > claude.pid; exec sleep 60");
+    let stop = |label: &str, agents: usize| {
+        let name = format!("{label}.pid");
+        world.until("all run", |world| {
+            pid_in(&world.path(&name)).is_some() && world.jobs().iter().filter(|job| job.agent).count() == agents
+        });
+        let inner = world.jobs().iter().filter(|job| !job.agent).map(|job| job.id).max().unwrap();
+        let out = world.command(&["stop", &inner.to_string()]).output().unwrap();
+        assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+        (inner, text(&out.stdout))
+    };
+    let job = world.job(&[], &format!("{}; true", sleeps("step")));
+    let (inner, said) = stop("step", 0);
+    assert_eq!(said, format!("ending job {} and everything it started, job {inner} included\n", inner - 1));
+    assert_eq!(code(&is_over_in(10, job)), 130);
+    // A script with an agent in it goes on, because the agent would stop with it.
+    let script =
+        format!("{claude:?} & until [ -e claude.pid ]; do sleep 0.05; done; {}; echo > went_on", sleeps("render"));
+    let job = world.job(&[], &script);
+    let (inner, said) = stop("render", 1);
+    assert_eq!(said, format!("ending job {inner}\n"));
+    world.until("the script goes on", |world| world.path("went_on").exists());
+    signal(pid_in(&world.path("claude.pid")).unwrap(), libc::SIGTERM);
+    is_over_in(10, job);
 }
 
 #[test]

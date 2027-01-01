@@ -31,13 +31,15 @@ Trabalhe como sempre. No dia seguinte:
 
 **Deu certo se:** as horas anotadas batem com o tempo em que o Mac ficou acordado, e os picos por tipo parecem reais.
 
-Se o Mac engasgou mesmo sem sair do verde, aumente a folga. O `doctor` diz quanto fica "sempre de folga" hoje: some uns
-4 GB e escreva o resultado no `~/.powercrew/config.toml`. Se hoje são 12,8 GB, por exemplo:
+Se o Mac engasgou mesmo sem sair do verde, aumente a folga em um terço. O `doctor` diz quanto fica "sempre de folga" hoje.
+Se são 12,8 GB, por exemplo, escreva isto no `~/.powercrew/config.toml` (4 GB virariam 5.5GB):
 
 ```toml
 [limits]
 slack = "17GB"
 ```
+
+Rode o `doctor` de novo. Se ele disser que não cabe mais nenhum teste do Unity, escreva um número menor.
 
 ## 3. Autoteste
 
@@ -50,13 +52,24 @@ slack = "17GB"
 ## 4. Fila
 
 ```sh
-mkdir -p ~/antes && cp ~/.zshrc ~/.claude/settings.json ~/antes/    # para comparar no passo 7
+mkdir -p ~/antes/.claude    # para comparar no passo 7
+for f in .zshenv .zprofile .zshrc .bash_profile .bashrc .profile .claude/settings.json; do
+  [ ! -e ~/$f ] || cp ~/$f ~/antes/$f
+done
 ~/.powercrew/bin/powercrew mode queue
 ~/.powercrew/bin/powercrew connect shell
 ~/.powercrew/bin/powercrew connect claude
 ```
 
-Abra uma janela nova do Terminal. Daqui em diante, `powercrew` basta.
+Uma sessão aberta antes disso não espera a vez, nem esta. **Peça ao dono para fechar este Claude Code e os outros
+agentes** e abrir de novo em uma janela nova do Terminal (`claude --continue` volta a esta conversa). Daqui em diante,
+`powercrew` basta.
+
+```sh
+powercrew doctor
+```
+
+Na parte "Comandos que passam pelo Powercrew", resolva o que aparecer como `atenção` ou `problema` antes de continuar.
 
 1. Abra dois testes em PlayMode ao mesmo tempo, em duas pastas do projeto. O segundo espera, e `powercrew why` diz por
    qual trabalho.
@@ -96,8 +109,10 @@ powercrew uninstall
 ```
 
 ```sh
-diff ~/antes/.zshrc ~/.zshrc && diff ~/antes/settings.json ~/.claude/settings.json && echo igual
+for f in .zshenv .zprofile .zshrc .bash_profile .bashrc .profile .claude/settings.json; do
+  if [ -e ~/antes/$f ] || [ -e ~/$f ]; then cmp ~/antes/$f ~/$f || echo "mudou: $f"; fi
+done
 ls ~/.powercrew; launchctl list | grep powercrew
 ```
 
-**Deu certo se:** aparece `igual`, a pasta não existe mais e o `launchctl` não mostra nada. Depois instale de novo.
+**Deu certo se:** não aparece nenhum `mudou`, a pasta não existe mais e o `launchctl` não mostra nada. Depois instale de novo.

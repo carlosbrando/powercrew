@@ -641,6 +641,7 @@ fn a_computer_in_trouble_says_what_to_do() {
         OnceLock::from(Machine { disk: Some(Disk { free: 30 * GB, total: 200 * GB }), ..exam.machine().clone() });
     let disk = computer::disk(&exam).unwrap();
     assert_eq!(disk.state, State::Attention);
+    assert!(disk.said.contains("os trabalhos maiores não começariam"), "nobody holds them yet: {}", disk.said);
     assert!(disk.fix.unwrap().contains("pelo menos 5,0 GB"), "the largest kind writes 15 GB and 20 stay free");
 
     exam.machine = OnceLock::from(Machine::default());

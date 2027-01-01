@@ -47,7 +47,7 @@ pub fn main(name: &str, args: Vec<OsString>) -> Result<i32> {
         Class::Light { .. } | Class::Heavy { .. } => {
             run::start(&home, &settings, lang, run::Ask::from_shim(real.into(), args))
         }
-        Class::Agent => gate::open(&home, lang, name, &real, &args),
+        Class::Agent => gate::open(&home, lang, classify::spelled(name, &words), &real, &args),
     }
 }
 
@@ -62,20 +62,24 @@ pub fn real_program(home: &Home, name: &str) -> Option<PathBuf> {
 }
 
 /// The first in `PATH` that is not us, because a project can put its own version of a tool there. What was written down
-/// when the shim was made is for programs that were started without the `PATH` of a shell.
+/// when the shim was made is for programs that were started without the `PATH` of a shell. `Blender` may lead to the shim
+/// of `blender`, and the program may have either name.
 fn find(home: &Home, name: &str, path: &OsStr) -> Option<PathBuf> {
+    let listed = classify::listed(name).unwrap_or(name);
     let noted = || {
         let text = fs::read_to_string(home.programs()).ok()?;
         let mut programs: BTreeMap<String, PathBuf> = toml::from_str(&text).ok()?;
-        programs.remove(name).filter(|path| is_program(path) && !is_us(path))
+        programs.remove(listed).filter(|path| is_program(path) && !is_us(path))
     };
-    in_path(home, name, path).or_else(noted)
+    in_path(home, name, path).or_else(|| in_path(home, listed, path)).or_else(noted)
 }
 
-pub fn in_path(home: &Home, name: &str, path: &OsStr) -> Option<PathBuf> {
+fn in_path(home: &Home, name: &str, path: &OsStr) -> Option<PathBuf> {
     let shims = home.shims();
     env::split_paths(path)
         .filter(|folder| *folder != shims)
+        // An empty entry is the current folder. A name without a slash would be looked for in `PATH`, where we are.
+        .map(|folder| if folder.as_os_str().is_empty() { PathBuf::from(".") } else { folder })
         .map(|folder| folder.join(name))
         .find(|path| is_program(path) && !is_us(path))
 }
@@ -128,6 +132,20 @@ mod tests {
         let path = env::join_paths([home.shims(), first, second.clone()]).unwrap();
         assert_eq!(in_path(&home, "dotnet", &path), Some(second.join("dotnet")));
         assert_eq!(in_path(&home, "unity", &path), None);
+    }
+
+    #[test]
+    fn either_spelling_finds_the_program() {
+        let place = tempfile::tempdir().unwrap();
+        let home = Home::at(place.path());
+        let (tools, noted) = (place.path().join("tools"), place.path().join("Blender.app/Blender"));
+        program(&noted);
+        fs::write(home.programs(), format!("blender = {noted:?}\n")).unwrap();
+        let path = env::join_paths([&tools]).unwrap();
+        assert_eq!(find(&home, "Blender", &path), Some(noted));
+        program(&tools.join("blender"));
+        assert!(find(&home, "BLENDER", &path).is_some_and(|found| found.starts_with(&tools)));
+        assert_eq!(find(&home, "Bake", &path), None);
     }
 
     #[test]

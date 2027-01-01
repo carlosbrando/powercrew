@@ -636,6 +636,46 @@ fn a_family_that_presents_itself_again_counts_once_in_any_order() {
 }
 
 #[test]
+fn a_step_that_is_known_before_its_script_belongs_to_it_afterwards() {
+    for has_number in [false, true] {
+        let mut world = World::new(36, 6, Mode::Queue);
+        world.tick();
+        let bench = |request| needs(&["bench"], request);
+        let first = start_all(&mut world, [bench(request("other", GB))])[0];
+        let script = world.governor.reserve();
+        let step = inside(script, bench(request("other", GB)));
+        let step = if has_number {
+            // From before, and smaller than the one of the script.
+            world.governor.take_in(world.now, Some(0), step, false)
+        } else {
+            ask(&mut world, step)
+        };
+        assert!(step > script, "{step} {script}");
+        stay_at(&mut world, 80, 1);
+        let script_bench = bench(request("other", GB));
+        assert_eq!(world.governor.take_in(world.now, Some(script), script_bench, false), script);
+        world.governor.finish(first);
+        stay_at(&mut world, 80, 1);
+        assert_eq!((state_of(&world, step), world.governor.root(step)), (State::Running, script));
+    }
+}
+
+#[test]
+fn what_a_job_leaves_running_belongs_to_the_one_around_it() {
+    let mut world = World::new(36, 6, Mode::Queue);
+    world.tick();
+    let script = start_all(&mut world, [needs(&["bench"], request("other", GB))])[0];
+    let step = start_all(&mut world, [inside(script, request("other", GB))])[0];
+    let left = start_all(&mut world, [inside(step, agent())])[0];
+    world.governor.finish(step);
+    let work = ask(&mut world, inside(left, needs(&["bench"], request("other", GB))));
+    stay_at(&mut world, 80, 1);
+    assert_eq!(state_of(&world, work), State::Running, "the script lends it the bench");
+    world.governor.finish(script);
+    assert_eq!(world.governor.job(left).unwrap().request.parent, None);
+}
+
+#[test]
 fn observing_judges_the_others_as_if_the_held_one_were_not_there() {
     let mut world = World::new(32, 8, Mode::Observe);
     world.add(heavy(10, 60));

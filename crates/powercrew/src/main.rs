@@ -7,6 +7,7 @@ mod gate;
 mod hook;
 mod launchd;
 mod paths;
+mod patience;
 mod run;
 mod selftest;
 mod service;
@@ -26,7 +27,7 @@ use std::{env, fs};
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use powercrew_core::classify::{AGENTS, SHIMS};
+use powercrew_core::classify;
 use powercrew_core::governor::{JobId, Mode};
 use powercrew_core::kinds::Priority;
 use powercrew_core::units::{self, Unreadable};
@@ -215,11 +216,8 @@ fn main() -> ExitCode {
     let mut args = env::args_os();
     let name = args.next().unwrap_or_default();
     let name = Path::new(&name).file_name().and_then(|name| name.to_str()).unwrap_or(COMMAND);
-    let result = if SHIMS.contains(&name) || AGENTS.contains(&name) {
-        shim::main(name, args.collect())
-    } else {
-        command(Cli::parse().command)
-    };
+    let result =
+        if classify::listed(name).is_some() { shim::main(name, args.collect()) } else { command(Cli::parse().command) };
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(error) => {

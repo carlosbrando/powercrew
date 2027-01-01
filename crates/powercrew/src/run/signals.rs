@@ -8,6 +8,8 @@ use std::os::unix::net::UnixDatagram;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use powercrew_core::proto::ProcId;
+
 /// Those that ask a program to stop, and those that want something else from it.
 const HEARD: [c_int; 6] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2];
 
@@ -21,6 +23,13 @@ pub struct Heard {
 impl Heard {
     pub fn asks_to_stop(self) -> bool {
         matches!(self.number, libc::SIGINT | libc::SIGTERM | libc::SIGHUP)
+    }
+
+    /// Whether one of these processes sent it, to us alone. macOS does not say who it was when we were stopped, as we are
+    /// while a job around us is paused. The system itself never sends SIGTERM.
+    pub fn is_from(self, watchers: &[ProcId]) -> bool {
+        let is_unknown = self.sender == 0 && self.number == libc::SIGTERM;
+        watchers.iter().any(|watcher| is_unknown || watcher.pid == self.sender)
     }
 
     /// Whether somebody pressed Ctrl-C or Ctrl-\ in the terminal. Everybody who is in front there hears it.

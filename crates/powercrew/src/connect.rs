@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::What;
 use crate::hook;
 use crate::launchd::{login_path, user_shell};
-use crate::paths::{Home, claude_folder, name_of, named_by, user_home, write_atomically};
+use crate::paths::{Home, claude_folder, is_same, name_of, named_by, user_home, write_atomically};
 use crate::text::{self, Lang};
 
 /// `mode` is the one that the service works in now.
@@ -239,6 +239,11 @@ impl Changes {
         self.files.iter().find(|change| change.path == path)
     }
 
+    /// The name by which a file was changed. It can have others, such as one through a link to its folder.
+    fn known_as(&self, path: &Path) -> PathBuf {
+        self.files.iter().find(|change| is_same(&change.path, path)).map_or(path, |change| &change.path).to_owned()
+    }
+
     fn has_claude(&self) -> bool {
         self.files.iter().any(|change| change.what == Owned::Claude)
     }
@@ -421,6 +426,7 @@ fn without_us(home: &Home, change: Option<&Change>, part: &Part, now: Option<&st
 
 /// Adds our part to a file, after keeping a copy and writing down what is about to change.
 fn put(home: &Home, changes: &mut Changes, path: &Path, part: &Part) -> Result<()> {
+    let path = &changes.known_as(path);
     let now = read_text(path)?;
     let before = without_us(home, changes.of(path), part, now.as_deref())?;
     let wanted = part.add(before.as_deref().unwrap_or_default())?;
@@ -447,6 +453,7 @@ fn put(home: &Home, changes: &mut Changes, path: &Path, part: &Part) -> Result<(
 
 /// Takes our part out of a file. Whether there was something to take out.
 fn take_out(home: &Home, changes: &mut Changes, path: &Path, part: &Part) -> Result<bool> {
+    let path = &changes.known_as(path);
     let now = read_text(path)?;
     let before = without_us(home, changes.of(path), part, now.as_deref())?;
     match &before {
@@ -773,13 +780,11 @@ fn disconnect_claude(home: &Home, owner: &Owner, folders: &[PathBuf]) -> Result<
     let mut done = Done::default();
     let mut files: Vec<PathBuf> = folders.iter().map(|folder| folder.join("settings.json")).collect();
     if folders.is_empty() {
-        files.extend([&owner.claude, &owner.home.join(".claude")].map(|folder| folder.join("settings.json")));
         let ours = changes.files.iter().filter(|change| change.what == Owned::Claude);
         files.extend(ours.map(|change| change.path.clone()));
+        files.extend([&owner.claude, &owner.home.join(".claude")].map(|folder| folder.join("settings.json")));
     }
-    files.sort();
-    files.dedup();
-    for path in files {
+    for path in distinct(files) {
         let known = changes.of(&path).is_some() || !folders.is_empty();
         match take_out(home, &mut changes, &path, &part) {
             Ok(true) => done.names.push(short(&owner.home, path.parent().unwrap_or(&path))),
@@ -1497,6 +1502,39 @@ mod tests {
         connect_claude(&place.home, &place.owner, Lang::En, std::slice::from_ref(&work), &[]).unwrap();
         assert_eq!(place.disconnect_claude().names, ["~/.claude-work"]);
         assert!(!work.join("settings.json").exists());
+    }
+
+    #[test]
+    fn a_claude_file_with_two_names_comes_back_to_the_letter() {
+        let folder_link: fn(&Place) = |place| symlink(".claude", place.owner.home.join(".claude-x")).unwrap();
+        let file_link: fn(&Place) = |place| {
+            fs::create_dir(place.owner.home.join(".claude-x")).unwrap();
+            symlink("../.claude/settings.json", place.owner.home.join(".claude-x/settings.json")).unwrap();
+        };
+        let steps: [(&[&str], &[&str]); 6] = [
+            (&[".claude-x"], &[]),
+            (&[".claude"], &[".claude-x"]),
+            (&[".claude-x", ".claude"], &[]),
+            (&[".claude", ".claude-x"], &[".claude-x", ".claude"]),
+            (&[".claude-x", ".claude", ".claude-x"], &[".claude"]),
+            (&[".claude", ".claude-x"], &[]),
+        ];
+        for link in [folder_link, file_link] {
+            for (names, gone) in steps {
+                let place = Place::new();
+                place.write(".claude/settings.json", r#"{"model":"x","permissions":{"allow":["Bash(git *)"]}}"#);
+                link(&place);
+                let before = place.everything();
+                let folders = |names: &[&str]| names.iter().map(|name| place.owner.home.join(name)).collect::<Vec<_>>();
+                // All at once, and then one by one.
+                for some in [names].into_iter().chain(names.chunks(1)) {
+                    let search = std::slice::from_ref(&place.programs);
+                    connect_claude(&place.home, &place.owner, Lang::En, &folders(some), search).unwrap();
+                }
+                disconnect_claude(&place.home, &place.owner, &folders(gone)).unwrap();
+                assert_eq!(place.everything(), before, "{names:?} {gone:?}");
+            }
+        }
     }
 
     #[test]

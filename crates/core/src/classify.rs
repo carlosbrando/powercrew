@@ -53,7 +53,7 @@ fn own<'a, 'b>(args: &'b [&'a str]) -> &'b [&'a str] {
 pub fn command(kinds: &Kinds, program: &str, args: &[&str]) -> Class {
     let class = match declared(kinds, program, args) {
         Some(kind) => Class::heavy(&kind),
-        None => known(file_name(program), args),
+        None => known(spelled(program, args), args),
     };
     match class {
         Class::Heavy { kind, .. } if !kinds.get(&kind).heavy => Class::Light { kind: Some(kind) },
@@ -69,7 +69,7 @@ fn known(program: &str, args: &[&str]) -> Class {
     match program {
         "unity" => unity(args),
         "Unity" => editor(args),
-        "blender" | "Blender" if !has_window(args) => Class::heavy("blender"),
+        "blender" if !has_window(args) => Class::heavy("blender"),
         "xcodebuild" => xcodebuild(args),
         "dotnet" => dotnet(args),
         "cargo" => cargo(args),
@@ -80,6 +80,14 @@ fn known(program: &str, args: &[&str]) -> Class {
         "codex" => codex(args),
         _ => Class::LIGHT,
     }
+}
+
+/// The name of a program as our lists have it. The Editor is called `Unity` and the tool `unity`, and on a Mac either
+/// name may lead to the other. Only the tool begins with a verb.
+pub fn spelled<'a>(program: &'a str, args: &[&str]) -> &'a str {
+    let name = file_name(program);
+    let is_editor = name == "Unity" && args.first().is_none_or(|arg| arg.starts_with('-'));
+    listed(name).filter(|_| !is_editor).unwrap_or(name)
 }
 
 /// Whether the program only shows its help or its version. What follows the name of what `swift run` starts is for
@@ -357,6 +365,11 @@ pub const SHIMS: &[&str] = &["unity", "blender", "xcodebuild", "dotnet", "cargo"
 /// The agents worth putting a gatekeeper in front of.
 pub const AGENTS: &[&str] = &["claude", "codex"];
 
+/// The name in our lists that this one leads to. The disk of a Mac finds `blender` also when asked for `Blender`.
+pub fn listed(name: &str) -> Option<&'static str> {
+    SHIMS.iter().chain(AGENTS).copied().find(|known| known.eq_ignore_ascii_case(name))
+}
+
 /// A process worth watching.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sighting {
@@ -575,6 +588,23 @@ mod tests {
         ] {
             assert!(matches!(judge(line), Class::Heavy { joins, .. } if joins == expected), "{line}");
         }
+    }
+
+    #[test]
+    fn capital_letters_make_no_difference() {
+        for (line, expected) in [
+            ("Blender -b hut.blend -a", "blender"),
+            ("CARGO test", "cargo"),
+            ("/usr/bin/Swift build", "swift"),
+            ("Unity test /games/one", "unity"),
+            ("Unity -batchmode -projectPath /games/one -testPlatform PlayMode", "playmode"),
+        ] {
+            assert_eq!(kind(line).as_deref(), Some(expected), "{line}");
+        }
+        assert_eq!(judge("Unity -projectPath build"), Class::LIGHT, "a window of the Editor");
+        assert_eq!(judge("Claude"), Class::Agent);
+        assert_eq!((listed("XcodeBuild"), listed("blender2"), listed("/a/cargo")), (Some("xcodebuild"), None, None));
+        assert_eq!((spelled("/a/Blender", &[]), spelled("tools/Bake", &[])), ("blender", "Bake"));
     }
 
     #[test]

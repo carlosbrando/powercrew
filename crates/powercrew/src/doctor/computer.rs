@@ -261,15 +261,21 @@ pub fn disk(exam: &Exam) -> Option<Check> {
         };
         Check::problem(GROUP, id, said, clean(limits.disk_floor - disk.free))
     } else if disk.free < limits.disk_floor.saturating_add(largest) {
-        let said = match lang {
-            Lang::En => {
+        let said = match (lang, exam.holds()) {
+            (Lang::En, true) => {
                 format!("{free} of disk are free. The largest jobs do not start, because {floor} always stay free.")
             }
-            Lang::Pt => {
-                format!(
-                    "Há {free} livres no disco. Os trabalhos maiores não começam, porque {floor} ficam sempre livres."
-                )
-            }
+            (Lang::En, false) => format!(
+                "{free} of disk are free. In the modes `queue` and `full`, the largest jobs would not start, because \
+                 {floor} always stay free."
+            ),
+            (Lang::Pt, true) => format!(
+                "Há {free} livres no disco. Os trabalhos maiores não começam, porque {floor} ficam sempre livres."
+            ),
+            (Lang::Pt, false) => format!(
+                "Há {free} livres no disco. Nos modos `queue` e `full`, os trabalhos maiores não começariam, porque \
+                 {floor} ficam sempre livres."
+            ),
         };
         Check::attention(GROUP, id, said, clean(limits.disk_floor.saturating_add(largest) - disk.free))
     } else {

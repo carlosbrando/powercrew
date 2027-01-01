@@ -17,11 +17,12 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::link::{GREETING, Link};
 use super::signals::{Heard, Signals};
-use super::{NEVER, NOT_NOW, STOPPED, Work, proc_id, solo};
+use super::streams::Output;
+use super::{NEVER, NOT_NOW, STOPPED, Work, in_job, proc_id, solo};
 use crate::client::Trouble;
 use crate::paths::{Home, launch_agent, name_of};
-use crate::shim;
 use crate::text::{self, Lang};
+use crate::{patience, shim};
 
 /// How long a job has to finish by itself after it was asked to.
 const GOODBYE: Duration = Duration::from_secs(5);
@@ -85,8 +86,8 @@ struct Permit {
 
 enum Over {
     Code(i32),
-    /// The service ended it. `called_off` is the code to give when somebody asked us to stop in the same moment: nobody
-    /// waits for the result any more.
+    /// The service ended it, and it runs `again` or does not. `called_off` is the code to give when somebody asked us to
+    /// stop in the same moment: nobody waits for the result any more.
     Ended {
         again: bool,
         why: EndWhy,
@@ -134,7 +135,7 @@ impl Supervisor<'_> {
                 self.say_stopped();
                 return Outcome::Code(called_off.unwrap_or(STOPPED));
             }
-            if called_off.is_some() || !again || self.work.output.take_back().is_err() {
+            if !again {
                 self.say_ended(why, called_off.is_none());
                 return Outcome::Code(called_off.unwrap_or(NOT_NOW));
             }
@@ -326,7 +327,7 @@ impl Supervisor<'_> {
             "o serviço não está rodando, então os comandos pesados rodam um por vez",
         ));
         loop {
-            if solo::take(&file, self.work.parent) {
+            if solo::take(&file, &self.work.enter.around) {
                 // The one before lets go when the service is back and knows about it. From then on the service decides.
                 if Link::open(self.home).await.is_ok() {
                     return None;
@@ -348,7 +349,10 @@ impl Supervisor<'_> {
         command.args(&self.work.args);
         // What an agent starts asks for a turn of its own.
         if !untold && !self.work.enter.agent {
-            command.env(JOB_VARIABLE, format!("{}.{}", job.unwrap_or(0), std::process::id()));
+            command.env(JOB_VARIABLE, in_job(job.unwrap_or(0), &self.work.enter.around));
+        }
+        if self.work.wait.is_none() && !self.work.enter.agent {
+            command.envs(patience::for_what_it_starts());
         }
         if self.work.enter.kind == "dotnet" {
             // Otherwise it leaves build servers behind that keep the memory for minutes.
@@ -364,6 +368,13 @@ impl Supervisor<'_> {
             command.process_group(0);
         }
 
+        // What others wrote while this was in line stays.
+        let output = Output::look();
+        let mut enter = self.enter(attempt, self.waited);
+        if !output.can_be_repeated() {
+            enter.repeatable = Some(false);
+        }
+        let repeatable = enter.repeatable != Some(false);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -380,11 +391,10 @@ impl Supervisor<'_> {
         let mut running = Running {
             home: self.home,
             lang: self.lang,
-            enter: self.enter(attempt, self.waited),
+            enter,
             root,
             terminal,
             group: own_group.then_some(pid),
-            parent: self.work.parent,
             link,
             untold,
             job,
@@ -397,7 +407,7 @@ impl Supervisor<'_> {
             stop_asked: None,
             to_ask: None,
         };
-        running.say(ToService::Started { root }).await;
+        running.say(ToService::Started { root, repeatable }).await;
         let status = running.until_over(&mut child, signals).await;
         let code = status.code();
         // The keyboard may have reached the command first, and then its end came before the news of the signal.
@@ -409,7 +419,7 @@ impl Supervisor<'_> {
         let called_off = running.called_off(ending.since).map(|number| 128 + number);
         // A Ctrl-C from before has nothing to do with this end.
         signals.interrupted &= called_off.is_some();
-        Over::Ended { again: ending.again, why: ending.why, called_off }
+        Over::Ended { again: ending.again && called_off.is_none() && output.take_back(), why: ending.why, called_off }
     }
 }
 
@@ -429,8 +439,6 @@ struct Running<'a> {
     terminal: bool,
     /// The process group of the command, when it has one of its own.
     group: Option<i32>,
-    /// The process that watches the job around this one.
-    parent: Option<i32>,
     link: Option<Link>,
     untold: bool,
     job: Option<JobId>,
@@ -467,18 +475,9 @@ impl Running<'_> {
         let mut back = pin!(reach_again(self.home));
         let status = loop {
             let is_alone = self.link.is_none() && !self.untold;
-            let said = async {
-                match &mut self.link {
-                    Some(link) => link.next().await,
-                    None => pending().await,
-                }
-            };
             tokio::select! {
                 status = child.wait() => break status,
-                said = said => match said {
-                    Some(message) => self.obey(message).await,
-                    None => self.link = None,
-                },
+                said = self.listen() => self.obey(said).await,
                 heard = signals.next() => self.pass_on(heard).await,
                 _ = tick.tick() => self.look_around().await,
                 link = &mut back, if is_alone => {
@@ -495,6 +494,14 @@ impl Running<'_> {
         }
         // An unknown end is not a good one.
         status.unwrap_or_else(|_| ExitStatus::from_raw(1 << 8))
+    }
+
+    /// The next thing the service says, or `None` when the line to it is cut. Without a line, this waits for ever.
+    async fn listen(&mut self) -> Option<ToClient> {
+        match &mut self.link {
+            Some(link) => link.next().await,
+            None => pending().await,
+        }
     }
 
     async fn say(&mut self, message: ToService) {
@@ -525,7 +532,11 @@ impl Running<'_> {
         self.members.dedup();
     }
 
-    async fn obey(&mut self, message: ToClient) {
+    async fn obey(&mut self, message: Option<ToClient>) {
+        let Some(message) = message else {
+            self.link = None;
+            return;
+        };
         self.heard = Instant::now();
         match message {
             ToClient::Freeze { members } if self.ending.is_none() => {
@@ -599,8 +610,8 @@ impl Running<'_> {
             // Everybody was asked already.
             return;
         }
-        // The job around this one only told us. Anybody else may have told the group, and then the command heard it too.
-        if self.group.is_some() || self.parent == Some(heard.sender) {
+        // A job around this one only told us. Anybody else may have told the group, and then the command heard it too.
+        if self.group.is_some() || heard.is_from(&self.enter.around) {
             ask(&self.whom_to_ask(), heard.number);
         } else if !is_known && self.to_ask.is_none() {
             self.to_ask = Some((now, self.whom_to_ask()));
@@ -647,7 +658,8 @@ impl Running<'_> {
         }
     }
 
-    /// The command is over; what it started may not be.
+    /// The command is over; what it started may not be. Until it is, the owner can still decide that it does not come
+    /// back.
     async fn see_everyone_off(&mut self) {
         let since = self.ending.as_ref().map_or_else(Instant::now, |ending| ending.since);
         loop {
@@ -662,7 +674,10 @@ impl Running<'_> {
                 self.signal(libc::SIGKILL);
                 return;
             }
-            sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                said = self.listen() => self.obey(said).await,
+                () = sleep(Duration::from_millis(100)) => {}
+            }
         }
     }
 }

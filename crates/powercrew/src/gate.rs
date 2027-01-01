@@ -34,13 +34,7 @@ pub fn open(home: &Home, lang: Lang, name: &str, real: &Path, args: &[OsString])
 
 /// What an agent asks for.
 pub fn enter(name: &str) -> Enter {
-    Enter {
-        kind: AGENT.to_owned(),
-        label: name.to_owned(),
-        parent: run::parent_job().map(|(job, _)| job),
-        agent: true,
-        ..Enter::default()
-    }
+    Enter { kind: AGENT.to_owned(), label: name.to_owned(), around: run::around(), agent: true, ..Enter::default() }
 }
 
 /// Returns why the agent may not open. The service then follows this process, which becomes the agent.
@@ -56,7 +50,7 @@ fn ask(home: &Home, name: &str) -> io::Result<Option<Block>> {
         match serde_json::from_str(&line) {
             Ok(ToClient::Go { .. }) => {
                 if let Some(root) = run::proc_id(std::process::id() as i32) {
-                    say(&mut stream, &ToService::Started { root })?;
+                    say(&mut stream, &ToService::Started { root, repeatable: false })?;
                 }
                 return Ok(None);
             }

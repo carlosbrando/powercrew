@@ -54,6 +54,14 @@ struct Tracked {
     name: Option<String>,
 }
 
+/// A job that runs since before the service was there and did not present itself yet, although somebody inside of it did.
+struct Expected {
+    /// The number that is kept for it.
+    job: JobId,
+    /// The one around it.
+    parent: Option<JobId>,
+}
+
 /// Somebody who spoke while it was not known yet who else is running.
 struct Held {
     conn: ConnId,
@@ -83,6 +91,8 @@ pub struct Engine {
     jobs: HashMap<JobId, Tracked>,
     /// Jobs of before a restart whose watcher did not present them yet.
     awaited: Vec<Live>,
+    /// By the process that watches them.
+    expected: HashMap<ProcId, Expected>,
     watcher: Watcher,
     /// Commands that work inside an open Editor, and the project of that Editor.
     users: HashMap<ProcId, String>,
@@ -148,6 +158,7 @@ impl Engine {
             held: Vec::new(),
             jobs: HashMap::new(),
             awaited: Vec::new(),
+            expected: HashMap::new(),
             watcher: Watcher::new(helpers::pretended_folder()),
             users: HashMap::new(),
             loose: Vec::new(),
@@ -289,14 +300,15 @@ impl Engine {
                 self.held.push(Held { conn, came: now, message });
             }
             ToService::Enter(_) | ToService::Back { .. } => self.present(now, conn, message),
-            ToService::Started { root } => {
-                let watcher = self.peer(conn);
+            ToService::Started { root, repeatable } => {
                 if let Some((job, tracked)) = job.and_then(|job| Some((job, self.jobs.get_mut(&job)?))) {
                     tracked.root = Some(root);
                     tracked.members.insert(root.pid, root.start);
-                    tracked.watcher = watcher;
-                    if watcher.is_some() {
+                    if tracked.watcher.is_some() {
                         self.write_down(job);
+                    }
+                    if !repeatable {
+                        self.governor.cannot_be_repeated(job);
                     }
                     // What an agent starts is not part of it.
                     if self.governor.job(job).is_some_and(|job| !job.request.agent) {
@@ -310,7 +322,12 @@ impl Engine {
                 }
             }
             ToService::Leave { hold } => {
-                if let Some(job) = job {
+                if let Some(at) = self.held.iter().position(|held| held.conn == conn) {
+                    // Without a number there would be no place to keep.
+                    let Held { came, message, .. } = self.held.remove(at);
+                    self.present(came, conn, message);
+                }
+                if let Some(job) = self.conns.get(&conn).and_then(|client| client.job) {
                     self.governor.leave(now, job, hold);
                     // The turn may have been given in this very moment, and nothing was started with it.
                     if self.governor.job(job).is_some_and(|job| !matches!(job.state, State::Held { .. })) {
@@ -373,14 +390,12 @@ impl Engine {
         }
     }
 
-    /// Those who are running come first, each after the one it runs inside of. The others keep their order.
+    /// Those who are running come first, the oldest before those it may have started. The others keep their order.
     fn let_in_the_held(&mut self) {
         let mut held = std::mem::take(&mut self.held);
-        let tree = Tree::read().ok();
-        let depth = |conn: ConnId| Some(tree.as_ref()?.ancestors(self.conns.get(&conn)?.pid?).count());
-        held.sort_by_key(|held| {
+        held.sort_by_cached_key(|held| {
             let is_running = matches!(held.message, ToService::Back { .. });
-            (!is_running, depth(held.conn).filter(|_| is_running))
+            (!is_running, self.peer(held.conn).filter(|_| is_running).map(|watcher| watcher.start))
         });
         for Held { conn, came, message } in held {
             self.present(came, conn, message);
@@ -454,7 +469,7 @@ impl Engine {
     }
 
     fn enter(&mut self, now: Millis, conn: ConnId, enter: Enter) {
-        let parent = self.parent_of(conn, enter.parent);
+        let parent = self.parent_of(conn, &enter.around);
         let (joins, name) = (enter.joins, enter.name.clone());
         let (request, work) = self.request(enter, parent);
         if let (true, Some(project)) = (joins, request.project.clone()) {
@@ -462,21 +477,37 @@ impl Engine {
         }
         let job = self.governor.enter(now, request);
         self.note(|store| store.set_last_job(job));
-        self.jobs.insert(job, Tracked { name, ..tracked(Some(conn), None, work) });
+        let watcher = self.peer(conn);
+        self.jobs.insert(job, Tracked { name, watcher, ..tracked(Some(conn), None, work) });
         if let Some(client) = self.conns.get_mut(&conn) {
             client.job = Some(job);
         }
     }
 
-    /// The job that a client runs inside of: the one above its process, or the one it names, which may present itself
-    /// later. Whoever is further inside has the larger number.
-    fn parent_of(&self, conn: ConnId, said: Option<JobId>) -> Option<JobId> {
-        let above = self.conns.get(&conn).and_then(|conn| conn.pid).and_then(|pid| {
-            let tree = Tree::read().ok()?;
-            owners(&tree, &self.anchors()).get(&pid).copied()
-        });
-        // Zero is a job that began without the service.
-        above.max(said.filter(|job| *job != 0))
+    /// The job that a client runs inside of: the one above its process, which can be an agent, or the one it names.
+    /// Whoever is further inside has the larger number.
+    fn parent_of(&mut self, conn: ConnId, around: &[ProcId]) -> Option<JobId> {
+        let tree = Tree::read().ok()?;
+        let above = self.conns.get(&conn)?.pid.and_then(|pid| owners(&tree, &self.anchors()).get(&pid).copied());
+        above.max(self.nearest(&tree, around))
+    }
+
+    /// The nearest job of which the watcher is still there. When it is not known here yet, it gets its number now, so
+    /// that whoever runs inside of it does not wait for it as for a stranger once it presents itself.
+    fn nearest(&mut self, tree: &Tree, around: &[ProcId]) -> Option<JobId> {
+        let (watcher, further) = around.split_first()?;
+        if !tree.is_alive(watcher.pid, watcher.start) {
+            return self.nearest(tree, further);
+        }
+        let known = self.jobs.iter().find(|(_, tracked)| tracked.watcher == Some(*watcher)).map(|(job, _)| *job);
+        let awaited = || self.awaited.iter().find(|live| live.watcher == *watcher).map(|live| live.job);
+        let expected = || self.expected.get(watcher).map(|expected| expected.job);
+        known.or_else(awaited).or_else(expected).or_else(|| {
+            let parent = self.nearest(tree, further);
+            let job = self.governor.reserve();
+            self.expected.insert(*watcher, Expected { job, parent });
+            Some(job)
+        })
     }
 
     fn request(&self, enter: Enter, parent: Option<JobId>) -> (Request, String) {
@@ -550,12 +581,15 @@ impl Engine {
         frozen: bool,
         ran: Millis,
     ) {
+        let watcher = self.peer(conn);
+        let kept = watcher.and_then(|watcher| self.expected.remove(&watcher)).map(|expected| expected.job);
+        let known = kept.or(known);
         let same = known.filter(|job| self.jobs.get(job).is_some_and(|tracked| tracked.root == Some(root)));
         self.awaited.retain(|live| live.root != root);
         self.absorb(root);
         let joins = enter.joins;
         let job = same.unwrap_or_else(|| {
-            let parent = self.parent_of(conn, enter.parent);
+            let parent = self.parent_of(conn, &enter.around);
             let name = enter.name.clone();
             let (request, work) = self.request(enter, parent);
             let job = self.governor.take_in(now.saturating_sub(ran), known, request, false);
@@ -567,7 +601,6 @@ impl Engine {
         if let (true, Some(project)) = (joins, project) {
             self.uses(now, conn, project);
         }
-        let watcher = self.peer(conn);
         let Some(tracked) = self.jobs.get_mut(&job) else { return };
         tracked.conn = Some(conn);
         tracked.watcher = watcher;
@@ -642,12 +675,13 @@ impl Engine {
             self.tell_job(job, ToClient::End { members: Vec::new(), again: false, why: EndWhy::Asked });
             self.governor.leave(now, job, false);
             self.forget(job);
-            return ToClient::Done;
+            return ToClient::Ending { job };
         }
-        match self.governor.stop(now, job) {
+        let top = self.governor.root(job);
+        match self.governor.stop(now, top) {
             Some(action) => {
                 self.carry_out(now, action);
-                ToClient::Done
+                ToClient::Ending { job: top }
             }
             None => ToClient::Failed {
                 message: if self.governor.job(job).is_some_and(|job| job.request.agent) {
@@ -742,6 +776,12 @@ impl Engine {
             self.governor.touch(now, project);
         }
 
+        // One that was over before it presented itself never will.
+        let is_over = |watcher: &ProcId| !tree.is_alive(watcher.pid, watcher.start);
+        for (_, Expected { job, parent }) in self.expected.extract_if(|watcher, _| is_over(watcher)) {
+            self.governor.hand_over(job, parent);
+        }
+
         let sightings = self.watcher.look(tree);
         let agent_jobs: HashSet<JobId> =
             self.governor.jobs().filter(|job| job.request.agent).map(|job| job.id).collect();
@@ -770,7 +810,8 @@ impl Engine {
     fn look_for_the_awaited(&mut self, tree: &Tree) {
         let is_lost = |live: &mut Live| !tree.is_alive(live.watcher.pid, live.watcher.start);
         let lost: Vec<Live> = self.awaited.extract_if(.., is_lost).collect();
-        for Live { job, root, .. } in lost {
+        for Live { job, root, parent, .. } in lost {
+            self.governor.hand_over(job, parent);
             if tree.is_alive(root.pid, root.start) {
                 log(&format!("job {job} lost its watcher, so it is ended"));
                 end_family(tree.family(root.pid).iter().map(|process| (process.pid, process.start)).collect());
@@ -891,6 +932,8 @@ impl Engine {
     }
 
     fn finish(&mut self, now: Millis, id: JobId, outcome: Outcome) {
+        let is_inside = |job: &&Job| job.request.parent == Some(id);
+        let left: Vec<JobId> = self.governor.jobs().filter(is_inside).map(|job| job.id).collect();
         if let (Some(job), Some(tracked)) = (self.governor.finish(id), self.jobs.get(&id)) {
             let started = job.started.unwrap_or(now);
             let run = Run {
@@ -908,6 +951,9 @@ impl Engine {
             }
         }
         self.forget(id);
+        for job in left {
+            self.write_down(job);
+        }
     }
 
     fn forget(&mut self, job: JobId) {

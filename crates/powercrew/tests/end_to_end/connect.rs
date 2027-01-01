@@ -1,6 +1,7 @@
 //! Claude Code and the shell: the hook, the shims behind it and the real processes around both.
 
 use std::os::unix::fs::PermissionsExt;
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -59,6 +60,25 @@ fn shell(world: &World, session: &str, line: &str) -> Command {
     command
 }
 
+/// Runs it to the end, which has to come soon.
+fn soon(mut command: Command) -> Output {
+    let mut job = Job(Some(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()));
+    let start = Instant::now();
+    while !job.is_over() {
+        assert!(start.elapsed() < Duration::from_secs(20), "it does not end: {command:?}");
+        sleep(Duration::from_millis(20));
+    }
+    job.end()
+}
+
+/// The person was away when Claude Code asked about the command.
+fn three_hours_pass(world: &World) {
+    for mark in fs::read_dir(world.root.join("h/sessions")).unwrap() {
+        let mark = fs::File::open(mark.unwrap().path()).unwrap();
+        mark.set_modified(SystemTime::now() - Duration::from_secs(3 * 60 * 60)).unwrap();
+    }
+}
+
 #[test]
 fn a_command_that_the_hook_moved_waits_for_as_long_as_it_takes() {
     let mut world = world();
@@ -68,13 +88,98 @@ fn a_command_that_the_hook_moved_waits_for_as_long_as_it_takes() {
     let input = hook(&world, &[], json!({ "command": "cargo build" }), "default").unwrap();
     assert_eq!(input, json!({ "command": "cargo build", "run_in_background": true, "timeout": 7_200_000 }));
 
+    three_hours_pass(&world);
+    let give_up = |session: &str, line: &str| {
+        let out = soon(shell(&world, session, line));
+        assert_eq!(code(&out), 75, "{line}: {}", text(&out.stderr));
+    };
+    give_up("another-session", "cargo build");
+    give_up(SESSION, "cargo test");
     let mut moved = Job(Some(shell(&world, SESSION, "cargo build").spawn().unwrap()));
-    let other = shell(&world, "another-session", "cargo build").output().unwrap();
-    assert_eq!(code(&other), 75, "{}", text(&other.stderr));
+    world.until("it took its mark", |world| fs::read_dir(world.root.join("h/sessions")).unwrap().count() == 0);
+    give_up(SESSION, "cargo build");
     assert!(!moved.is_over(), "it waits beyond the patience of an agent");
     fs::write(world.path("free"), "").unwrap();
     let moved = moved.end();
     assert_eq!((code(&moved), text(&moved.stdout).as_str()), (0, "real cargo build\n"), "{}", text(&moved.stderr));
+}
+
+#[test]
+fn what_a_moved_command_starts_is_as_patient_as_it() {
+    let mut world = world();
+    world.shim("cargo", "echo \"real cargo $*\"");
+    world.shim("dotnet", "cargo build");
+    world.shim("swift", "CLAUDE_CODE_SESSION_ID=inner cargo build");
+    world.start();
+    let _holder = hold_the_bench(&world);
+    for line in ["dotnet test", "swift build"] {
+        hook(&world, &[], json!({ "command": line }), "default").unwrap();
+    }
+    three_hours_pass(&world);
+    assert_eq!(code(&soon(shell(&world, SESSION, "swift build"))), 75, "somebody looks at what another agent starts");
+    let mut moved = Job(Some(shell(&world, SESSION, "dotnet test").spawn().unwrap()));
+    world.until("the step waits", |world| world.jobs().iter().any(|job| job.state == Doing::Waiting));
+    sleep(Duration::from_secs(2));
+    assert!(!moved.is_over(), "the step gave up");
+    fs::write(world.path("free"), "").unwrap();
+    let moved = moved.end();
+    assert_eq!((code(&moved), text(&moved.stdout).as_str()), (0, "real cargo build\n"), "{}", text(&moved.stderr));
+}
+
+#[test]
+fn an_empty_entry_in_path_is_the_current_folder() {
+    let mut world = world();
+    world.shim("cargo", "echo elsewhere");
+    world.fake("work/cargo", "echo \"here $*\"");
+    world.start();
+    for path in [format!("{}::/usr/bin:/bin", world.root.join("h/shims").display()), format!("{}:", path(&world))] {
+        for line in ["cargo --version", "cargo build"] {
+            let mut command = shell(&world, SESSION, line);
+            command.env("PATH", &path);
+            let out = soon(command);
+            assert_eq!(text(&out.stdout), format!("here{}\n", &line[5..]), "{path}: {}", text(&out.stderr));
+        }
+    }
+}
+
+/// The disk of a Mac finds the link `blender` when asked for `Blender`. Elsewhere a second link does the same.
+#[test]
+fn a_link_works_whatever_the_capital_letters() {
+    let mut world = world();
+    world.shim("cargo", "echo \"real cargo $*\"");
+    let real = world.fake("Apps/Blender", "echo \"real $*\"");
+    fs::write(world.root.join("h/programs.toml"), format!("blender = {real:?}\n")).unwrap();
+    for name in ["blender", "Blender", "CARGO"] {
+        let _ = symlink(POWERCREW, world.root.join("h/shims").join(name));
+    }
+    world.start();
+    let apps = format!("{}:{}", path(&world), world.root.join("Apps").display());
+    for path in [path(&world), apps] {
+        for name in
+            ["blender", "Blender", &format!("{POWERCREW} run -- Blender"), &format!("{POWERCREW} run -- blender")]
+        {
+            let mut command = shell(&world, SESSION, &format!("{name} -b hut.blend -a"));
+            command.env("PATH", &path);
+            let out = soon(command);
+            let said = (code(&out), text(&out.stdout));
+            assert_eq!(said, (0, "real -b hut.blend -a\n".to_owned()), "{name}: {}", text(&out.stderr));
+        }
+    }
+    let _holder = hold_the_bench(&world);
+    let path = format!("{}:{}", path(&world), world.root.join("bin").display());
+    let mut command = shell(&world, SESSION, "CARGO build");
+    command.env("PATH", path);
+    assert_eq!(code(&soon(command)), 75, "it is as heavy as `cargo build`");
+}
+
+#[test]
+fn a_declared_command_without_a_path_is_left_to_the_shell() {
+    let world = world();
+    fs::write(world.path("powercrew.toml"), "[kinds.bake]\ncommands = [\"touch hut\", \"tools/bake\"]\n").unwrap();
+    let ask = |line: &str| hook(&world, &[], json!({ "command": line }), "bypassPermissions");
+    assert_eq!(ask("touch hut"), None, "it may be an alias or a function");
+    let command = ask("tools/bake hut").unwrap()["command"].as_str().unwrap().to_owned();
+    assert!(command.ends_with("powercrew run -- tools/bake hut"), "{command}");
 }
 
 #[test]
@@ -103,8 +208,8 @@ fn a_program_called_by_its_path_goes_through_the_line_unless_a_rule_speaks_of_it
         input["command"].as_str().unwrap().contains(" run -- ").then_some(())
     };
     assert!(asks(&["--dangerously-skip-permissions"], "bypassPermissions").is_some());
-    assert!(asks(&["--allowedTools", "Bash"], "default").is_some());
     assert!(asks(&[], "default").is_none(), "somebody may be asked about it");
+    assert!(asks(&["--allowedTools", "Bash"], "default").is_none());
 
     let rule = format!("Bash({blender}:*)");
     let settings = json!({ "permissions": { "deny": [rule] } }).to_string();

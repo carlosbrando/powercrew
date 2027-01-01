@@ -56,8 +56,8 @@ Um passo de cada vez. Todos têm volta.
 | `claude` e `codex` não abrem com pouca memória | `powercrew connect agents` | `powercrew disconnect agents` |
 
 `connect shell` vale para zsh, bash e fish, e lá o próprio `powercrew` também passa a ser encontrado. `connect claude` liga
-ele junto, porque é ali que os comandos esperam. O texto dos seus comandos não muda, então as suas regras de permissão e os
-seus apelidos continuam valendo. Depois de ligar um dos dois, feche e abra de novo os terminais e os agentes.
+ele junto, porque é ali que os comandos esperam. As suas regras de permissão e os seus apelidos continuam valendo. Depois de
+ligar um dos dois, feche e abra de novo os terminais e os agentes.
 
 `powercrew off` solta tudo na hora, e `powercrew uninstall` deixa o computador como era.
 

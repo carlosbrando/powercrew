@@ -1,13 +1,13 @@
 //! What the input and the output of a command are connected to, which decides whether it can be run twice.
 
-use std::{io, ptr};
+use std::ptr;
 
 /// What happens to the output when the command is run again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Output {
     /// A terminal, or the place where errors go too: what we say about it stands between the two runs.
     Explained,
-    /// A file of its own, which can be cut back to the length it had at the start.
+    /// A file of its own, which can be cut back to the length it has now.
     File { start: i64 },
     /// Somebody may have read it already, and would take two runs for one.
     Gone,
@@ -41,16 +41,15 @@ impl Output {
         self != Output::Gone
     }
 
-    /// Takes back what the command wrote, before it runs again.
-    pub fn take_back(self) -> io::Result<()> {
+    /// Takes back what the command wrote, before it runs again. `false` when that is not possible.
+    pub fn take_back(self) -> bool {
         self.take_back_from(1)
     }
 
-    fn take_back_from(self, out: i32) -> io::Result<()> {
-        let Output::File { start } = self else { return Ok(()) };
+    fn take_back_from(self, out: i32) -> bool {
+        let Output::File { start } = self else { return self.can_be_repeated() };
         // SAFETY: plain calls about an open file.
-        let failed = unsafe { libc::ftruncate(out, start) == -1 || libc::lseek(out, start, libc::SEEK_SET) == -1 };
-        if failed { Err(io::Error::last_os_error()) } else { Ok(()) }
+        unsafe { libc::ftruncate(out, start) == 0 && libc::lseek(out, start, libc::SEEK_SET) == start }
     }
 }
 
@@ -89,7 +88,7 @@ fn kind(stat: &libc::stat) -> libc::mode_t {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
@@ -104,7 +103,7 @@ mod tests {
         let output = Output::of(file.as_raw_fd(), errors.as_raw_fd());
         assert_eq!(output, Output::File { start: 5 });
         write!(file, "half of it").unwrap();
-        output.take_back_from(file.as_raw_fd()).unwrap();
+        assert!(output.take_back_from(file.as_raw_fd()));
         write!(file, "all").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "head,all");
     }
@@ -120,9 +119,10 @@ mod tests {
         let appended = File::options().append(true).open(&path).unwrap();
         let in_the_middle = File::options().write(true).open(&path).unwrap();
         for out in [pipe.as_raw_fd(), socket.as_raw_fd(), appended.as_raw_fd(), in_the_middle.as_raw_fd()] {
-            assert_eq!(Output::of(out, errors.as_raw_fd()), Output::Gone);
+            let output = Output::of(out, errors.as_raw_fd());
+            assert_eq!(output, Output::Gone);
+            assert!(!output.can_be_repeated() && !output.take_back_from(out));
         }
-        assert!(!Output::Gone.can_be_repeated());
     }
 
     #[test]

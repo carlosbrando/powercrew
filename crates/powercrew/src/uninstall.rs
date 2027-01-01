@@ -46,18 +46,21 @@ impl Uninstaller<'_> {
     /// `person` is where somebody can answer, if anybody can.
     fn run(&self, yes: bool, person: Option<impl BufRead>) -> Result<i32> {
         let folder = self.home.folder();
-        self.refuse_another_service()?;
+        let stays = self.another_stays();
+        if !stays {
+            self.refuse_another_service()?;
+        }
         if folder.exists() {
             self.refuse_what_is_not_ours()?;
         }
-        println!("{}", self.plan());
+        println!("{}", self.plan(stays));
         if !yes && !self.confirm(person)? {
             println!("{}", self.lang.pick("Nothing was removed.", "Nada foi removido."));
             return Ok(1);
         }
         self.turn_off();
         // What is needed to undo the rest, this command included, goes last and only when the rest is undone.
-        let undone = self.disconnect_all() & self.check(&self.removal(None), (self.remove_service)());
+        let undone = (stays || self.disconnect_all()) & self.check(&self.removal(None), (self.remove_service)());
         if !undone || self.still_answers() {
             let folder = tilde(folder.display());
             println!(
@@ -82,11 +85,18 @@ impl Uninstaller<'_> {
         }
         println!(
             "{}",
-            self.lang.pick(
-                "Powercrew was removed. Open new terminal windows: the ones that are open may still look for it.",
-                "O Powercrew foi removido. Abra janelas novas do terminal: as que estão abertas ainda podem \
-                 procurar por ele.",
-            )
+            if stays {
+                self.lang.pick(
+                    "This installation was removed. The other one is as it was.",
+                    "Esta instalação foi removida. A outra continua como estava.",
+                )
+            } else {
+                self.lang.pick(
+                    "Powercrew was removed. Open new terminal windows: the ones that are open may still look for it.",
+                    "O Powercrew foi removido. Abra janelas novas do terminal: as que estão abertas ainda podem \
+                     procurar por ele.",
+                )
+            }
         );
         Ok(0)
     }
@@ -96,6 +106,14 @@ impl Uninstaller<'_> {
         let Some(other) = &self.other_home else { return Ok(()) };
         let refused = self.lang.pick("Nothing was removed", "Nada foi removido");
         bail!(launchd::belongs_to_another(self.lang, refused, other, &paths::launch_agent()?))
+    }
+
+    /// Whether this folder is only an installation that was refused, because another one is in use. It changed nothing
+    /// outside, so it can go without the other one.
+    fn another_stays(&self) -> bool {
+        let in_use = |other: &PathBuf| other.join("bin").join(COMMAND).exists();
+        let connected = self.home.changes().exists() || self.home.shims().exists();
+        self.other_home.as_ref().is_some_and(in_use) && self.home.folder().exists() && !connected
     }
 
     /// `POWERCREW_HOME` can point anywhere, and what is removed does not come back.
@@ -124,16 +142,18 @@ impl Uninstaller<'_> {
     }
 
     /// What is about to be removed, line by line.
-    fn plan(&self) -> String {
+    fn plan(&self, stays: bool) -> String {
         let lang = self.lang;
         let mut lines = vec![lang.pick("This will be removed:", "Isto vai ser removido:").to_owned()];
-        lines.push(
-            lang.pick(
-                "- what `powercrew connect` changed in the shell, in the agents and in Claude Code",
-                "- o que `powercrew connect` mudou no shell, nos agentes e no Claude Code",
-            )
-            .to_owned(),
-        );
+        if !stays {
+            lines.push(
+                lang.pick(
+                    "- what `powercrew connect` changed in the shell, in the agents and in Claude Code",
+                    "- o que `powercrew connect` mudou no shell, nos agentes e no Claude Code",
+                )
+                .to_owned(),
+            );
+        }
         if let Some(file) = &self.service_file {
             let file = tilde(file.display());
             lines.push(
@@ -492,6 +512,23 @@ mod tests {
     }
 
     #[test]
+    fn an_installation_that_was_refused_goes_without_the_one_in_use() {
+        let mut user = User::new();
+        let other = user.place.path().join("crew");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        fs::write(other.join("bin").join(COMMAND), "").unwrap();
+        user.other_home = Some(other.clone());
+        symlink(user.home.bin().join(COMMAND), user.link()).unwrap();
+        fs::create_dir(user.home.shims()).unwrap();
+        assert!(user.simply(true, None).is_err(), "what was connected leads here");
+        fs::remove_dir(user.home.shims()).unwrap();
+        assert_eq!(user.simply(true, None).unwrap(), 0);
+        assert!(!user.home.folder().exists() && user.link().symlink_metadata().is_err());
+        assert!(other.join("bin").join(COMMAND).exists());
+        assert_eq!(*user.done.borrow(), ["service"], "what the other one changed stays");
+    }
+
+    #[test]
     fn a_folder_kept_on_another_disk_goes_too() {
         let mut user = User::new();
         let link = user.place.path().join("short");
@@ -576,7 +613,7 @@ mod tests {
             disconnect: &|_| Ok(0),
             remove_service: &|| Ok(()),
         };
-        let plan = uninstaller.plan();
+        let plan = uninstaller.plan(false);
         assert!(plan.contains("2 jobs started through powercrew are running"), "{plan}");
         assert!(!plan.contains("the background service"), "{plan}");
         assert_eq!(user.simply(true, None).unwrap(), 1, "somebody started a service by hand");

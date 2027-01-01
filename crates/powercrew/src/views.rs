@@ -95,11 +95,11 @@ pub fn summary(home: &Home, lang: Lang, hours: u32, json: bool) -> Result<i32> {
 }
 
 /// The number of a job that is named by its number or, when it is detached, by its name.
-fn number_of(jobs: &[JobView], lang: Lang, job: &str) -> Result<JobId> {
+fn number_of(home: &Home, lang: Lang, job: &str) -> Result<JobId> {
     if let Ok(number) = job.parse() {
         return Ok(number);
     }
-    let found = jobs.iter().find(|view| view.name.as_deref() == Some(job));
+    let found = look(home, lang)?.jobs.into_iter().find(|view| view.name.as_deref() == Some(job));
     found.map(|view| view.id).with_context(|| no_such_job(lang, job))
 }
 
@@ -121,10 +121,12 @@ fn no_such_job(lang: Lang, job: impl std::fmt::Display) -> String {
 }
 
 pub fn stop(home: &Home, lang: Lang, job: &str) -> Result<i32> {
-    let jobs = look(home, lang)?.jobs;
-    let job = number_of(&jobs, lang, job)?;
-    let top = top_of(&jobs, job);
-    ask(home, lang, &ToService::Stop { job })?;
+    let job = number_of(home, lang, job)?;
+    // What runs inside of another ends together with it.
+    let top = match ask(home, lang, &ToService::Stop { job })? {
+        ToClient::Ending { job } => job,
+        other => bail!("unexpected answer: {other:?}"),
+    };
     println!(
         "{}",
         match top == job {
@@ -136,14 +138,6 @@ pub fn stop(home: &Home, lang: Lang, job: &str) -> Result<i32> {
         }
     );
     Ok(0)
-}
-
-/// The job that ends when somebody stops this one. What runs inside of another ends together with it.
-fn top_of(jobs: &[JobView], job: JobId) -> JobId {
-    let find = |id| jobs.iter().find(|view| view.id == id);
-    let above = |view: &&JobView| find(view.parent?).filter(|above| above.id < view.id && !above.agent);
-    let running = find(job).filter(|view| view.state != Doing::Waiting);
-    std::iter::successors(running, above).last().map_or(job, |top| top.id)
 }
 
 fn explain(lang: Lang, mode: Mode) -> &'static str {
@@ -492,22 +486,6 @@ mod tests {
         for mode in [Mode::Off, Mode::Observe] {
             let idle = says(65_000, mode);
             assert!(idle.contains("sem uso há 1m 05s ") && !idle.contains("fecha"), "{idle}");
-        }
-    }
-
-    #[test]
-    fn a_stop_names_the_job_that_really_ends() {
-        let inside = |id, parent, state| JobView { parent: Some(parent), ..view(id, state) };
-        let agent = JobView { agent: true, ..view(1, Doing::Running) };
-        let jobs = vec![
-            agent,
-            inside(2, 1, Doing::Running),
-            inside(3, 2, Doing::Paused),
-            inside(4, 3, Doing::Running),
-            inside(5, 2, Doing::Waiting),
-        ];
-        for (job, ends) in [(1, 1), (2, 2), (3, 2), (4, 2), (5, 5), (9, 9)] {
-            assert_eq!(top_of(&jobs, job), ends, "{job}");
         }
     }
 

@@ -2,19 +2,18 @@
 //!
 //! It sends heavy work to the background, where it can wait for its turn, and leaves the text of the command as it is:
 //! the shim of that name does the waiting, and the rules, the aliases and the `PATH` of the person go on deciding. Only
-//! a program without a shim gets `powercrew run --` in front, where no rule and no question is about that text. It never
-//! grants permission and never refuses anything. When something is unclear it says nothing.
+//! a program called by its path gets `powercrew run --` in front, where no rule and no question is about that text. It
+//! never grants permission and never refuses anything. When something is unclear it says nothing.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
 use std::{env, fs, io, panic};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use powercrew_core::classify::{self, Class, SHIMS};
+use powercrew_core::classify::{self, Class};
 use powercrew_core::governor::Mode;
 use powercrew_core::kinds::{AGENT, Kinds};
 use powercrew_core::shell::{self, Line, Next, Simple};
@@ -23,8 +22,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::paths::{Home, claude_folder, named_by};
+use crate::patience;
 use crate::settings::Settings;
-use crate::shim;
 
 /// The tool whose commands are looked at, which is also what the hook is registered for.
 pub const TOOL: &str = "Bash";
@@ -32,9 +31,6 @@ pub const TOOL: &str = "Bash";
 /// In a session without a person, Claude Code ends a background command after half an hour, the wait in line
 /// included, unless it was given longer. This is the most it accepts.
 const LONGEST: u64 = 120 * MINUTE;
-
-/// How long a session stays patient after the hook said so: enough for the command to start.
-const PATIENT: Duration = Duration::from_secs(60);
 
 const MOVED: &str = "Powercrew moved this command to the background, because heavy commands wait for their turn on \
     this computer. You will be told when it ends. Do not start it again. The folder of the session did not change.";
@@ -127,15 +123,24 @@ fn answer(home: &Home, look_around: impl FnOnce() -> Surroundings, input: &str) 
         return None;
     }
     let asked = call.tool_input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
-    if asked {
-        be_patient(home, &call.session_id);
-    }
     let command = call.tool_input.get("command")?.as_str()?;
-    let line = shell::read(command).ok()?;
+    let Ok(line) = shell::read(command) else {
+        if asked {
+            patience::leave_for_session(home, &call.session_id);
+        }
+        return None;
+    };
     let kinds = settings.kinds_in(&folder(&call.cwd, &line));
+    let commands = || line.commands.iter().chain(&line.inner);
+    let waiting: Vec<(&str, &[String])> = commands().filter_map(|command| what_waits(&kinds, command)).collect();
     // Whoever writes `&` goes on without looking, and would not notice that the work gave up waiting.
-    if line.background && line.commands.iter().chain(&line.inner).any(|command| is_heavy(&kinds, command)) {
-        be_patient(home, &call.session_id);
+    let nobody_looks = asked || (line.background && !waiting.is_empty());
+    if nobody_looks {
+        patience::leave(home, &call.session_id, waiting.iter().copied());
+        // The others may be scripts, with heavy commands that cannot be seen from here.
+        if waiting.len() < commands().count() {
+            patience::leave_for_session(home, &call.session_id);
+        }
     }
     let heavy: Vec<&Simple> = line.commands.iter().filter(|command| is_heavy(&kinds, command)).collect();
     if heavy.is_empty() {
@@ -144,12 +149,12 @@ fn answer(home: &Home, look_around: impl FnOnce() -> Surroundings, input: &str) 
 
     let around = look_around();
     let rules = Rules::read(&around, &call.cwd);
-    let follows = |command: &&&Simple| may_follow(home, &around.path, command) && rules.let_us_in_front(&call, command);
+    let follows = |command: &&&Simple| rules.let_us_in_front(&call, command);
     let places: Vec<usize> = heavy.iter().filter(follows).map(|command| command.start).collect();
     let waits = !places.is_empty() || heavy.iter().any(|command| has_shim(home, &around.path, command));
     // What a subagent leaves in the background ends with the subagent.
     let moves = waits
-        && !asked
+        && !nobody_looks
         && around.background
         && call.agent_id.is_none()
         && heavy.len() == 1
@@ -167,7 +172,7 @@ fn answer(home: &Home, look_around: impl FnOnce() -> Surroundings, input: &str) 
     // Without a `permissionDecision`, the person's own rules decide, as they would have.
     let mut output = json!({ "hookEventName": "PreToolUse" });
     if moves {
-        be_patient(home, &call.session_id);
+        patience::leave(home, &call.session_id, waiting);
         tool_input.insert("run_in_background".into(), true.into());
         tool_input.insert("timeout".into(), LONGEST.into());
         output["additionalContext"] = MOVED.into();
@@ -182,47 +187,22 @@ fn is_heavy(kinds: &Kinds, command: &Simple) -> bool {
     matches!(classify::command(kinds, program, &args), Class::Heavy { .. })
 }
 
+/// The program and the arguments that will stand in line, also when somebody wrote `powercrew run --` in front of them.
+fn what_waits<'a>(kinds: &Kinds, command: &'a Simple) -> Option<(&'a str, &'a [String])> {
+    let program = command.program.as_deref()?;
+    if program.rsplit('/').next() == Some(COMMAND) && command.args.first().is_some_and(|verb| verb == "run") {
+        let (_, behind) = command.args.split_at(command.args.iter().position(|arg| arg == "--")? + 1);
+        return behind.split_first().map(|(program, args)| (program.as_str(), args));
+    }
+    is_heavy(kinds, command).then_some((program, &command.args))
+}
+
 /// Whether the command leads to a shim, as far as the line and the aliases of the person agree. A session that is older
 /// than the shims does not have them in `PATH`.
 fn has_shim(home: &Home, path: &OsStr, command: &Simple) -> bool {
-    let program = command.program.as_deref().filter(|program| SHIMS.contains(program));
+    let program = command.program.as_deref().filter(|program| !program.contains('/'));
     program.is_some_and(|program| home.shims().join(program).is_symlink())
         && env::split_paths(path).any(|folder| folder == home.shims())
-}
-
-/// Whether the command would do the same with us in front. A name that is not a program in `PATH` is an alias or a
-/// function, which only the shell can find.
-fn may_follow(home: &Home, path: &OsStr, command: &Simple) -> bool {
-    let program = command.program.as_deref().filter(|program| !SHIMS.contains(program));
-    program.is_some_and(|program| program.contains('/') || shim::in_path(home, program, path).is_some())
-}
-
-/// Leaves a mark for what this session is about to start: nobody is looking, so it may wait for as long as it takes.
-fn be_patient(home: &Home, session: &str) {
-    let Some(mark) = mark(home, session) else { return };
-    let _ = fs::create_dir_all(home.sessions());
-    for old in fs::read_dir(home.sessions()).into_iter().flatten().flatten() {
-        if !is_recent(&old.path()) {
-            let _ = fs::remove_file(old.path());
-        }
-    }
-    // Writing nothing into a file that is already empty does not change its time everywhere.
-    let _ = fs::File::create(mark).and_then(|mark| mark.set_modified(SystemTime::now()));
-}
-
-/// Whether the hook said a moment ago that the session of this command may wait for as long as it takes.
-pub fn is_patient(home: &Home) -> bool {
-    env::var("CLAUDE_CODE_SESSION_ID").is_ok_and(|session| mark(home, &session).is_some_and(|mark| is_recent(&mark)))
-}
-
-fn mark(home: &Home, session: &str) -> Option<PathBuf> {
-    let is_plain = !session.is_empty() && session.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '-');
-    is_plain.then(|| home.sessions().join(session))
-}
-
-fn is_recent(mark: &Path) -> bool {
-    let changed = fs::metadata(mark).and_then(|mark| mark.modified());
-    changed.is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age < PATIENT))
 }
 
 fn is_cd(command: &Simple) -> bool {
@@ -255,7 +235,6 @@ fn one_piece(line: &Line) -> bool {
 /// program would be for all of them.
 struct Rules {
     texts: Vec<String>,
-    allow_everything: bool,
     /// There may be a rule that we did not see, or a question about every command.
     in_doubt: bool,
 }
@@ -271,7 +250,7 @@ impl Rules {
             None => sources.push(Err(anyhow!("it is not known how Claude Code was started"))),
         }
         let in_doubt = sources.iter().any(Result::is_err);
-        let mut rules = Rules { texts: Vec::new(), allow_everything: false, in_doubt };
+        let mut rules = Rules { texts: Vec::new(), in_doubt };
         sources.iter().flatten().for_each(|settings| rules.add(settings));
         rules
     }
@@ -282,21 +261,23 @@ impl Rules {
             list.filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
         };
         let everything = |rule: &String| matches!(rule.as_str(), "Bash" | "Bash(*)" | "Bash(:*)");
-        let allowed = texts("/permissions/allow");
         let others = [texts("/permissions/deny"), texts("/permissions/ask")].concat();
-        self.allow_everything |= allowed.iter().any(everything);
-        self.in_doubt |= others.iter().any(everything);
-        self.texts.extend(allowed.iter().chain(&others).filter_map(|rule| about_shell(rule)));
+        // A program of the company says which rules there are.
+        let told_by_a_program = ["policyHelper", "policyHelpers"].iter().any(|key| settings.get(key).is_some());
+        self.in_doubt |= told_by_a_program || others.iter().any(everything);
+        self.texts.extend(texts("/permissions/allow").iter().chain(&others).filter_map(|rule| about_shell(rule)));
         self.texts.extend(texts("/sandbox/excludedCommands"));
     }
 
-    /// Whether nobody is asked about a command that starts with `powercrew run --`, and no rule is about the program
-    /// behind it.
+    /// Whether the command does the same with us in front: nobody is asked about it, no rule is about its program, and
+    /// that is written as a path. A plain name may be an alias or a function, which only the shell can find.
     fn let_us_in_front(&self, call: &Call, command: &Simple) -> bool {
-        let nobody_asks =
-            self.allow_everything || matches!(call.permission_mode.as_str(), "bypassPermissions" | "auto");
+        let nobody_asks = matches!(call.permission_mode.as_str(), "bypassPermissions" | "auto");
         let program = command.program.as_deref().unwrap_or_default();
-        nobody_asks && !self.in_doubt && !self.texts.iter().any(|rule| speaks_of(rule, program))
+        nobody_asks
+            && program.contains('/')
+            && !self.in_doubt
+            && !self.texts.iter().any(|rule| speaks_of(rule, program))
     }
 
     /// Whether some rule is about how a command runs, and not about its text.
@@ -426,7 +407,7 @@ fn main_checkout(folder: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     use super::*;
 
@@ -494,9 +475,13 @@ mod tests {
             Some(answer["updatedInput"]["command"].as_str().unwrap().replace(self.home.bin().to_str().unwrap(), "BIN"))
         }
 
-        /// Whether the hook left a mark, which is then taken away.
-        fn is_patient(&self) -> bool {
-            fs::remove_file(self.home.sessions().join("abc")).is_ok()
+        /// How many marks the hook left: for the commands of the line, and for all of the session. They are taken away.
+        fn marks(&self) -> (usize, usize) {
+            let names = fs::read_dir(self.home.sessions()).into_iter().flatten().flatten().map(|file| file.file_name());
+            let all: Vec<OsString> = names.collect();
+            let _ = fs::remove_dir_all(self.home.sessions());
+            let of_session = all.iter().filter(|name| *name == "abc").count();
+            (all.len() - of_session, of_session)
         }
     }
 
@@ -516,7 +501,7 @@ mod tests {
         assert_eq!(answer["hookEventName"], "PreToolUse");
         assert!(answer.get("permissionDecision").is_none(), "it must never grant permission");
         assert!(answer["additionalContext"].as_str().unwrap().contains("The folder of the session did not change"));
-        assert!(place.is_patient());
+        assert_eq!(place.marks(), (1, 0));
     }
 
     #[test]
@@ -530,42 +515,31 @@ mod tests {
             ("cargo b; echo $?", false),
             ("(cd x && cargo b)", false),
         ] {
-            assert_eq!((place.moves(command), place.is_patient()), (expected, expected), "{command}");
+            assert_eq!((place.moves(command), place.marks()), (expected, (expected.into(), 0)), "{command}");
         }
     }
 
     #[test]
     fn what_is_in_the_background_already_may_wait_for_as_long_as_it_takes() {
         let place = Place::new(QUEUE);
-        let call = place.call(json!({ "command": "./build-all.sh", "run_in_background": true }));
-        assert_eq!((place.answer(&call), place.is_patient()), (None, true));
-        for (command, expected) in [
-            ("dotnet run & sleep 5; curl localhost", true),
-            ("(cd web && dotnet run > log 2>&1) &", true),
-            ("echo $(cargo b & wait)", true),
-            ("server & sleep 5; curl localhost", false),
-            ("dotnet test; echo '&'", false),
+        for (command, asked, expected) in [
+            ("./build-all.sh", true, (0, 1)),
+            ("for i in 1 2; do cargo b; done", true, (0, 1)),
+            ("cargo b", true, (1, 0)),
+            ("cargo b && dotnet test && dotnet test", true, (3, 0)),
+            ("cargo b | tail", true, (1, 1)),
+            ("powercrew run --kind slow -- make hut", true, (1, 0)),
+            ("dotnet run & sleep 5; curl localhost", false, (1, 1)),
+            ("(cd web && dotnet run > log 2>&1) &", false, (1, 1)),
+            ("echo $(cargo b & wait)", false, (1, 1)),
+            ("/home/me/.powercrew/bin/powercrew run -- make hut &", false, (1, 0)),
+            ("server & sleep 5; curl localhost", false, (0, 0)),
+            ("dotnet test; echo '&'", false, (0, 0)),
+            ("powercrew run -- make hut", false, (0, 0)),
         ] {
-            let call = place.call(json!({ "command": command }));
-            assert_eq!((place.answer(&call), place.is_patient()), (None, expected), "{command}");
+            let call = place.call(json!({ "command": command, "run_in_background": asked }));
+            assert_eq!((place.answer(&call), place.marks()), (None, expected), "{command}");
         }
-    }
-
-    #[test]
-    fn a_mark_is_for_one_session_and_does_not_last() {
-        let place = Place::new(QUEUE);
-        let old = place.home.sessions().join("old");
-        place.write(&old, "");
-        fs::File::open(&old).unwrap().set_modified(SystemTime::now() - 2 * PATIENT).unwrap();
-        assert!(!is_recent(&old));
-        for session in ["", "..", "a/b", "a b", "../shims/cargo"] {
-            let mut call = place.call(json!({ "command": "cargo b" }));
-            call["session_id"] = session.into();
-            assert!(place.answer(&call).is_some());
-            assert!(old.exists(), "{session:?} is no name for a file");
-        }
-        assert!(place.moves("cargo b"));
-        assert!(is_recent(&place.home.sessions().join("abc")) && !old.exists());
     }
 
     #[test]
@@ -576,7 +550,7 @@ mod tests {
         assert_eq!(place.answer(&call), None);
         place.around.background = false;
         assert!(!place.moves("cargo b"));
-        assert!(!place.is_patient());
+        assert_eq!(place.marks(), (0, 0));
     }
 
     #[test]
@@ -622,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_without_a_shim_gets_us_in_front() {
+    fn a_program_called_by_its_path_gets_us_in_front() {
         let place = Place::new(QUEUE);
         place.write(&place.project.join("powercrew.toml"), "[kinds.bake]\ncommands = [\"tools/bake\", \"bake\"]\n");
         for (command, expected) in [
@@ -632,11 +606,7 @@ mod tests {
         ] {
             assert_eq!(place.unasked(command), Some(expected.replace('X', "BIN/powercrew run --")), "{command}");
         }
-        assert_eq!(place.unasked("bake hut"), None, "it is an alias, or nothing at all");
-        let program = place.around.managed.join("../programs/bake");
-        place.write(&program, "");
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(place.unasked("bake hut").as_deref(), Some("BIN/powercrew run -- bake hut"));
+        assert_eq!(place.unasked("bake hut"), None, "it may be an alias or a function");
         fs::create_dir_all(place.project.join("../two")).unwrap();
         assert_eq!(place.unasked("cd ../two && tools/bake hut"), None, "that project did not declare it");
     }
@@ -662,9 +632,15 @@ mod tests {
         assert!(!changes("default") && !changes("acceptEdits") && !changes("dontAsk") && !changes("new"));
         let settings = place.project.join(".claude/settings.json");
         place.write(&settings, &json!({ "permissions": { "allow": ["Bash"] } }).to_string());
-        assert!(changes("default") && changes("dontAsk"));
+        assert!(!changes("default"), "this session may have other settings than the ones that we found");
         place.write(&settings, &json!({ "permissions": { "allow": ["Bash"], "ask": ["Bash"] } }).to_string());
-        assert!(!changes("default") && !changes("bypassPermissions"));
+        assert!(!changes("bypassPermissions"));
+        for key in ["policyHelper", "policyHelpers"] {
+            place.write(&settings, "{}");
+            assert!(changes("bypassPermissions"));
+            place.write(&settings, &json!({ key: { "path": "/usr/local/bin/rules" } }).to_string());
+            assert!(!changes("bypassPermissions"), "a program of the company knows the rules");
+        }
     }
 
     #[test]
