@@ -13,49 +13,43 @@ use powercrew_core::kinds::AGENT;
 use powercrew_core::proto::{Enter, ToClient, ToService};
 
 use crate::paths::Home;
-use crate::shim::hand_over;
+use crate::shim::become_program;
 use crate::text::{self, Lang};
 use crate::{client, run};
 
 /// Longer than this and the agent opens anyway: a slow service must not look like a broken agent.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// `record` is the name of a detached job, whose result this process has to write down.
-pub fn open(
-    home: &Home,
-    lang: Lang,
-    name: &str,
-    real: &Path,
-    args: &[OsString],
-    record: Option<String>,
-) -> Result<i32> {
-    let stay = record.is_some();
-    match ask(home, name, record) {
+pub fn open(home: &Home, lang: Lang, name: &str, real: &Path, args: &[OsString]) -> Result<i32> {
+    match ask(home, name) {
         Ok(Some(block)) => {
             let not_opened = lang.pick("this agent was not opened:", "este agente não foi aberto:");
             text::say(format!("{not_opened} {}", text::block_for_command(lang, &block)));
             Ok(run::NOT_NOW)
         }
         // Without a service there is nobody to ask.
-        Ok(None) | Err(_) => Ok(hand_over(real, args, stay)),
+        Ok(None) | Err(_) => Ok(become_program(real, args)),
     }
 }
 
-/// Returns why the agent may not open. The service then follows this process, which becomes the agent or stays with it.
-fn ask(home: &Home, name: &str, record: Option<String>) -> io::Result<Option<Block>> {
-    let mut stream = UnixStream::connect(home.socket().map_err(io::Error::other)?)?;
-    stream.set_read_timeout(Some(PATIENCE))?;
-    stream.set_write_timeout(Some(PATIENCE))?;
-    let enter = Enter {
+/// What an agent asks for.
+pub fn enter(name: &str) -> Enter {
+    Enter {
         kind: AGENT.to_owned(),
         label: name.to_owned(),
         parent: run::parent_job().map(|(job, _)| job),
-        name: record,
         agent: true,
         ..Enter::default()
-    };
+    }
+}
+
+/// Returns why the agent may not open. The service then follows this process, which becomes the agent.
+fn ask(home: &Home, name: &str) -> io::Result<Option<Block>> {
+    let mut stream = UnixStream::connect(home.socket().map_err(io::Error::other)?)?;
+    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_write_timeout(Some(PATIENCE))?;
     say(&mut stream, &client::hello())?;
-    say(&mut stream, &ToService::Enter(enter))?;
+    say(&mut stream, &ToService::Enter(enter(name)))?;
     let mut lines = BufReader::new(stream.try_clone()?).lines();
     loop {
         let line = lines.next().ok_or(io::ErrorKind::UnexpectedEof)??;

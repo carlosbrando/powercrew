@@ -5,10 +5,10 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use powercrew_core::MINUTE;
 use powercrew_core::governor::{JobId, Mode};
 use powercrew_core::proto::{Doing, JobView, Picture, Report, ToClient, ToService};
 use powercrew_core::units::show_time;
+use powercrew_core::{MINUTE, Millis, SECOND};
 
 use crate::client::{self, Trouble};
 use crate::paths::Home;
@@ -59,7 +59,7 @@ pub fn why(home: &Home, lang: Lang, job: Option<JobId>) -> Result<i32> {
     }
     for view in jobs {
         let reason = reason(lang, view).map_or_else(String::new, |reason| format!(": {reason}"));
-        println!("{} ({}) {}{reason}", view.id, view.label, state(lang, view));
+        println!("{} ({}) {}{reason}", view.id, view.label, state(lang, picture.mode, view));
     }
     Ok(0)
 }
@@ -95,12 +95,11 @@ pub fn summary(home: &Home, lang: Lang, hours: u32, json: bool) -> Result<i32> {
 }
 
 /// The number of a job that is named by its number or, when it is detached, by its name.
-pub fn number_of(home: &Home, lang: Lang, job: &str) -> Result<JobId> {
+fn number_of(jobs: &[JobView], lang: Lang, job: &str) -> Result<JobId> {
     if let Ok(number) = job.parse() {
         return Ok(number);
     }
-    let picture = look(home, lang)?;
-    let found = picture.jobs.iter().find(|view| view.name.as_deref() == Some(job));
+    let found = jobs.iter().find(|view| view.name.as_deref() == Some(job));
     found.map(|view| view.id).with_context(|| no_such_job(lang, job))
 }
 
@@ -122,10 +121,29 @@ fn no_such_job(lang: Lang, job: impl std::fmt::Display) -> String {
 }
 
 pub fn stop(home: &Home, lang: Lang, job: &str) -> Result<i32> {
-    let job = number_of(home, lang, job)?;
+    let jobs = look(home, lang)?.jobs;
+    let job = number_of(&jobs, lang, job)?;
+    let top = top_of(&jobs, job);
     ask(home, lang, &ToService::Stop { job })?;
-    println!("{} {job}", lang.pick("ending job", "encerrando o trabalho"));
+    println!(
+        "{}",
+        match top == job {
+            true => lang.pick(format!("ending job {job}"), format!("encerrando o trabalho {job}")),
+            false => lang.pick(
+                format!("ending job {top} and everything it started, job {job} included"),
+                format!("encerrando o trabalho {top} e tudo que ele abriu, inclusive o {job}"),
+            ),
+        }
+    );
     Ok(0)
+}
+
+/// The job that ends when somebody stops this one. What runs inside of another ends together with it.
+fn top_of(jobs: &[JobView], job: JobId) -> JobId {
+    let find = |id| jobs.iter().find(|view| view.id == id);
+    let above = |view: &&JobView| find(view.parent?).filter(|above| above.id < view.id && !above.agent);
+    let running = find(job).filter(|view| view.state != Doing::Waiting);
+    std::iter::successors(running, above).last().map_or(job, |top| top.id)
 }
 
 fn explain(lang: Lang, mode: Mode) -> &'static str {
@@ -144,27 +162,35 @@ fn explain(lang: Lang, mode: Mode) -> &'static str {
 }
 
 pub fn show_mode(home: &Home, settings: &Settings, lang: Lang) -> Result<i32> {
-    let running = client::look(home).ok();
-    let mode = running.as_ref().map_or(settings.mode, |picture| picture.mode);
-    println!("{}", explain(lang, mode));
-    if running.is_none() {
-        text::say(Trouble::Away.say(lang));
+    let picture = client::look(home);
+    println!("{}", explain(lang, picture.as_ref().map_or(settings.mode, |picture| picture.mode)));
+    if let Err(trouble) = picture {
+        text::say(trouble.say(lang));
     }
     Ok(0)
 }
 
 pub fn set_mode(home: &Home, lang: Lang, mode: Mode) -> Result<i32> {
-    match client::ask(home, &ToService::SetMode { mode }, PATIENCE) {
+    let asked = client::ask(home, &ToService::SetMode { mode }, PATIENCE);
+    match &asked {
         Ok(_) => {}
         // It has to work even when the service does not.
         Err(Trouble::Away | Trouble::Slow | Trouble::Fenced) => settings::change(home, "mode", mode.name())?,
         Err(trouble) => bail!(trouble.say(lang)),
     }
     println!("{}", explain(lang, mode));
+    if let Err(trouble) = asked
+        && mode != Mode::Off
+    {
+        text::say(trouble.say(lang));
+    }
     Ok(0)
 }
 
-fn state(lang: Lang, view: &JobView) -> String {
+/// The service looks once per second, and is late on a busy computer.
+const IN_USE: Millis = 3 * SECOND;
+
+fn state(lang: Lang, mode: Mode, view: &JobView) -> String {
     match view.state {
         Doing::Waiting => lang.pick("waiting", "na fila").into(),
         Doing::Running if view.adopted => lang.pick("running (counted only)", "rodando (só contado)").into(),
@@ -172,7 +198,13 @@ fn state(lang: Lang, view: &JobView) -> String {
         Doing::Running => lang.pick("running", "rodando").into(),
         Doing::Paused => lang.pick("paused", "pausado").into(),
         Doing::Ending => lang.pick("ending", "encerrando").into(),
-        Doing::Warm => lang.pick("idle, closes by itself", "ocioso, fecha sozinho").into(),
+        Doing::Warm if view.state_for < IN_USE => lang.pick("in use", "em uso").into(),
+        Doing::Warm => {
+            let time = show_time(view.state_for);
+            let idle = lang.pick(format!("idle for {time}"), format!("sem uso há {time}"));
+            let closes = if mode < Mode::Queue { "" } else { lang.pick(", closes by itself", ", fecha sozinho") };
+            idle + closes
+        }
     }
 }
 
@@ -255,7 +287,7 @@ pub fn draw(lang: Lang, picture: &Picture) -> String {
                 job.id.to_string(),
                 job.label.clone(),
                 job.project.clone().unwrap_or_default(),
-                state(lang, job),
+                state(lang, picture.mode, job),
                 show_time(if waiting { job.waited } else { job.ran }),
                 memory,
             ]);
@@ -302,11 +334,12 @@ pub fn sum_up(lang: Lang, report: &Report) -> String {
         return lang.pick("Nothing was recorded yet.\n", "Ainda não há nada anotado.\n").into();
     }
     let recorded = show_time(report.recorded);
-    let mut text = if pt {
-        format!("Últimas {}h ({recorded} anotadas)\n\n", report.hours)
-    } else {
-        format!("Last {}h ({recorded} recorded)\n\n", report.hours)
+    let hours = match report.hours {
+        1 => lang.pick("Last hour", "Última hora").to_owned(),
+        hours => lang.pick(format!("Last {hours}h"), format!("Últimas {hours}h")),
     };
+    let mut text =
+        lang.pick(format!("{hours} ({recorded} recorded)\n\n"), format!("{hours} ({recorded} de anotações)\n\n"));
     let colors = [
         powercrew_core::pressure::Color::Green,
         powercrew_core::pressure::Color::Yellow,
@@ -446,6 +479,39 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_editor_says_whether_somebody_works_in_it_and_whether_it_closes() {
+        let says = |state_for, mode| {
+            let editor = JobView { state_for, ..view(1, Doing::Warm) };
+            draw(Lang::Pt, &Picture { mode, ..picture(vec![editor]) })
+        };
+        let used = says(900, Mode::Full);
+        assert!(used.contains("em uso ") && !used.contains("fecha"), "{used}");
+        for mode in [Mode::Queue, Mode::Full] {
+            assert!(says(65_000, mode).contains("sem uso há 1m 05s, fecha sozinho"), "{}", says(65_000, mode));
+        }
+        for mode in [Mode::Off, Mode::Observe] {
+            let idle = says(65_000, mode);
+            assert!(idle.contains("sem uso há 1m 05s ") && !idle.contains("fecha"), "{idle}");
+        }
+    }
+
+    #[test]
+    fn a_stop_names_the_job_that_really_ends() {
+        let inside = |id, parent, state| JobView { parent: Some(parent), ..view(id, state) };
+        let agent = JobView { agent: true, ..view(1, Doing::Running) };
+        let jobs = vec![
+            agent,
+            inside(2, 1, Doing::Running),
+            inside(3, 2, Doing::Paused),
+            inside(4, 3, Doing::Running),
+            inside(5, 2, Doing::Waiting),
+        ];
+        for (job, ends) in [(1, 1), (2, 2), (3, 2), (4, 2), (5, 5), (9, 9)] {
+            assert_eq!(top_of(&jobs, job), ends, "{job}");
+        }
+    }
+
+    #[test]
     fn the_summary_tells_held_from_would_have_held() {
         let held = |why: &str, observed| HeldReport { kind: "unity".into(), why: why.into(), times: 3, observed };
         let report = Report {
@@ -462,5 +528,8 @@ mod tests {
         assert!(text[first..second].contains("in use"), "{text}");
         assert!(text[second..].contains("memory"), "{text}");
         assert!(sum_up(Lang::Pt, &Report::default()).contains("Ainda não"));
+        let last_hour = Report { hours: 1, ..report };
+        assert!(sum_up(Lang::Pt, &last_hour).starts_with("Última hora ("));
+        assert!(sum_up(Lang::En, &last_hour).starts_with("Last hour ("));
     }
 }

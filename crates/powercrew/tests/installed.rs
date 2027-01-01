@@ -41,7 +41,8 @@ impl User {
 
     fn run(&self, language: &str, args: &[&str]) -> (Output, String) {
         let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_powercrew")), args);
-        self.hear(command.env("POWERCREW_LANG", language))
+        // These tests can run as root, which only a pretended computer allows.
+        self.hear(command.env("POWERCREW_LANG", language).env("POWERCREW_PRETEND", self.path("memory")))
     }
 
     fn hear(&self, command: &mut Command) -> (Output, String) {

@@ -3,9 +3,10 @@
 mod common;
 
 use common::{End, Truth, World, request};
-use powercrew_core::governor::{Action, Block, Job, JobId, Mode, Request, State};
+use powercrew_core::SECOND;
+use powercrew_core::governor::{Action, Block, Governor, Job, JobId, Limits, Mode, Request, State};
 use powercrew_core::kinds::Priority;
-use powercrew_core::pressure::Color;
+use powercrew_core::pressure::{Color, Reading};
 use powercrew_core::units::{GB, MB};
 use proptest::prelude::*;
 
@@ -37,8 +38,25 @@ fn jobs(most: usize) -> impl Strategy<Value = Vec<Truth>> {
     prop::collection::vec(prop_oneof![4 => single, 1 => family], 1..most)
 }
 
+/// A script that calls an agent, which starts heavy work of its own, and perhaps more work next to it.
+fn script_with_an_agent() -> impl Strategy<Value = Truth> {
+    let work = || prop::collection::vec(job(), 1..3);
+    (job(), work(), work(), 50..300u64).prop_map(|(parent, inner, mut beside, percent)| {
+        let agent = Request { agent: true, repeatable: false, ..request("agent", GB) };
+        let grown = |job: Truth| Truth { peak: job.peak / 100 * percent, ..job };
+        beside = beside.into_iter().map(grown).collect();
+        beside.push(Truth { children: inner.into_iter().map(grown).collect(), ..Truth::new(agent, 30) });
+        Truth { peak: parent.peak / 10, children: beside, ..parent }
+    })
+}
+
 fn ram() -> impl Strategy<Value = u64> {
     prop::sample::select(vec![16u64, 24, 32, 36, 48, 64])
+}
+
+fn is_inside(world: &World, child: &Job, parent: JobId) -> bool {
+    let above = |id: &JobId| world.governor.job(*id).and_then(|job| job.request.parent);
+    std::iter::successors(child.request.parent, above).any(|id| id == parent)
 }
 
 /// Checks what must be true after every second.
@@ -46,15 +64,12 @@ fn check(world: &World) {
     let governor = &world.governor;
     let live: Vec<_> =
         governor.jobs().filter(|job| !matches!(job.state, State::Waiting | State::Held { .. })).collect();
-    let is_inside = |child: &Job, parent: &Job| {
-        let above = |id: JobId| governor.job(id).and_then(|job| job.request.parent);
-        std::iter::successors(child.request.parent, |id| above(*id)).any(|id| id == parent.id)
-    };
     let mut held = std::collections::BTreeMap::new();
     for job in &live {
         for claim in &job.request.claims {
             // What a job holds is used by one of those inside of it.
-            let lends = live.iter().any(|other| other.request.claims.contains(claim) && is_inside(other, job));
+            let lends =
+                live.iter().any(|other| other.request.claims.contains(claim) && is_inside(world, other, job.id));
             if !lends {
                 held.entry(claim.clone()).or_insert_with(Vec::new).push(job.id);
             }
@@ -79,12 +94,20 @@ fn check_promises(world: &World, seen: usize) {
     }
 }
 
-/// Whatever is left was told that only the owner can make room, or is the parent of a job that was told so.
+/// Whatever is left was told that only the owner can make room, or waits for a job that was told so.
 fn waits_for_the_owner(world: &World) -> bool {
     let jobs: Vec<_> = world.governor.jobs().collect();
     let told = jobs.iter().any(|job| matches!(job.block, Some(Block::TooBig { .. })));
-    let has_waiting_child = |id| jobs.iter().any(|job| job.request.parent == Some(id) && job.state == State::Waiting);
-    told && jobs.iter().all(|job| job.state == State::Waiting || has_waiting_child(job.id))
+    let waits_inside = |id| jobs.iter().any(|job| job.state == State::Waiting && is_inside(world, job, id));
+    told && jobs.iter().all(|job| job.state == State::Waiting || waits_inside(job.id))
+}
+
+/// Whether somebody runs who does not only wait for those it started.
+fn somebody_works(world: &World) -> bool {
+    let jobs: Vec<_> = world.governor.jobs().collect();
+    let stands = |job: &&&Job| matches!(job.state, State::Waiting | State::Frozen { .. });
+    let waits = |id| jobs.iter().filter(stands).any(|job| is_inside(world, job, id));
+    jobs.iter().any(|job| job.state == State::Running && !job.request.agent && !waits(job.id))
 }
 
 fn live_through(world: &mut World, seconds: u64) -> bool {
@@ -146,6 +169,107 @@ proptest! {
             });
         }
         prop_assert!(live_through(&mut world, HOUR), "{:?}", world.log);
+    }
+
+    /// An agent and the script around it are never paused or ended, and they do not wait for each other for ever.
+    #[test]
+    fn a_script_and_the_agent_it_calls_are_left_alone(
+        ram in ram(),
+        scripts in prop::collection::vec(script_with_an_agent(), 1..4),
+        others in jobs(4),
+    ) {
+        let mut world = World::new(ram, 4, Mode::Full);
+        for truth in scripts.into_iter().chain(others) {
+            world.add(truth);
+        }
+        let mut done = false;
+        for _ in 0..12 * HOUR {
+            let seen = world.log.len();
+            done = live_through(&mut world, 1);
+            for (_, action) in &world.log[seen..] {
+                if let Action::Freeze(id) | Action::End { job: id, .. } = action {
+                    let has_agent = world.governor.family(*id).any(|id| world.governor.job(id).unwrap().request.agent);
+                    prop_assert!(!has_agent, "{:?}", world.log);
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        prop_assert!(done || waits_for_the_owner(&world), "{:?}", world.log);
+    }
+
+    /// While somebody is paused, somebody else gets somewhere. Otherwise nobody would give memory back.
+    #[test]
+    fn nobody_is_paused_for_the_sake_of_those_who_only_wait(
+        jobs in prop::collection::vec((any::<prop::sample::Index>(), any::<bool>(), any::<bool>()), 2..8),
+    ) {
+        let mut world = World::new(64, 6, Mode::Full);
+        world.tick();
+        let stay_at = |world: &mut World, level: u8| {
+            world.now += SECOND;
+            let reading = Reading { level, ..*world.governor.reading() };
+            world.governor.read(world.now, reading, &Default::default(), Vec::new());
+            world.governor.decide(world.now);
+        };
+        let mut ids = Vec::new();
+        for (parent, is_inside, needs_gpu) in jobs {
+            let parent = (is_inside && !ids.is_empty()).then(|| *parent.get(&ids));
+            let claims = if needs_gpu { vec!["gpu".to_owned()] } else { Vec::new() };
+            ids.push(world.governor.enter(world.now, Request { parent, claims, ..request("other", GB) }));
+            stay_at(&mut world, 80);
+        }
+        let mut stuck = 0;
+        for _ in 0..600 {
+            stay_at(&mut world, 38);
+            let paused = world.governor.jobs().filter(|job| matches!(job.state, State::Frozen { .. })).count();
+            stuck = if paused > 0 && !somebody_works(&world) { stuck + 1 } else { 0 };
+            // One of them goes on every ten seconds.
+            prop_assert!(stuck <= 11 * paused, "{:?}", world.governor.jobs().collect::<Vec<_>>());
+        }
+    }
+
+    /// Jobs present themselves in any order after a restart, and lend the same things to each other.
+    #[test]
+    fn a_family_is_the_same_in_whatever_order_it_comes_back(
+        family in prop::collection::vec((any::<prop::sample::Index>(), 1..9u64, prop::bool::weighted(0.3)), 1..8),
+        order in any::<prop::sample::Selector>(),
+    ) {
+        let members: Vec<(JobId, Request)> = (1..).zip(&family).map(|(id, (parent, gb, agent))| {
+            let parent = (id > 1).then(|| parent.index(id as usize - 1) as JobId + 1);
+            (id, Request { parent, agent: *agent, ..request("other", gb * GB) })
+        }).collect();
+        let mut shuffled = Vec::new();
+        let mut left = members.clone();
+        while !left.is_empty() {
+            let index = order.select(0..left.len());
+            shuffled.push(left.remove(index));
+        }
+        let come_back = |members: Vec<(JobId, Request)>| {
+            let mut governor = Governor::new(Limits::for_machine(64 * GB, 1000 * GB), Mode::Full, 1);
+            for (id, request) in members {
+                governor.take_in(0, Some(id), request, false);
+            }
+            let roots: Vec<JobId> = governor.jobs().map(|job| governor.root(job.id)).collect();
+            (governor.committed(), roots)
+        };
+        prop_assert_eq!(come_back(members), come_back(shuffled));
+    }
+
+    /// What the owner is told to free is enough, and not more than that.
+    #[test]
+    fn what_is_missing_is_exactly_what_is_missing(ram in ram(), used in 1..70_000u64, memory in 500..14_000u64) {
+        let ask = |demand: u64| {
+            let mut governor = Governor::new(Limits::for_machine(ram * GB, 1000 * GB), Mode::Queue, 1);
+            let reading = Reading { ram: ram * GB, demand, level: 100, disk_free: 500 * GB, ..Reading::default() };
+            governor.read(0, reading, &Default::default(), Vec::new());
+            governor.would_wait(0, &request("other", memory * MB))
+        };
+        if let Some(Block::TooBig { missing, .. }) = ask(used * MB) {
+            prop_assert_eq!(ask((used * MB).saturating_sub(missing)), None);
+            let almost = ask((used * MB).saturating_sub(missing - 1));
+            prop_assert_eq!(almost, Some(Block::TooBig { needs: memory * MB, missing: 1 }));
+        }
     }
 
     /// The owner's work is never paused while something less urgent runs.

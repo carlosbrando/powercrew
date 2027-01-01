@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use powercrew_core::proto::Doing;
-use powercrew_core::units::show;
+use powercrew_host::Memory;
 
 use crate::paths::Home;
 use crate::run::{JOB_VARIABLE, NEVER, NOT_NOW};
@@ -33,7 +33,7 @@ const SETTINGS: &str = "mode = \"full\"\nkeep_awake = false\n[limits]\ndisk_floo
 type Step = fn(&mut Place) -> Result<String>;
 
 pub fn selftest(lang: Lang) -> Result<i32> {
-    let mut place = Place::new()?;
+    let mut place = Place::new(lang)?;
     let steps: [(&str, Step); 8] = [
         (lang.pick("reads the memory and the processes", "lê a memória e os processos"), read),
         (lang.pick("the service starts", "o serviço liga"), start),
@@ -63,18 +63,19 @@ pub fn selftest(lang: Lang) -> Result<i32> {
 }
 
 struct Place {
+    lang: Lang,
     folder: PathBuf,
     home: Home,
     service: Option<Child>,
 }
 
 impl Place {
-    fn new() -> Result<Place> {
+    fn new(lang: Lang) -> Result<Place> {
         forget_dead(Path::new(TEMPORARY));
         let folder = Path::new(TEMPORARY).join(format!("{NAME}{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&folder).with_context(|| format!("cannot create {folder:?}"))?;
         let home = Home::at(&folder.join("home"));
-        let place = Place { folder, home, service: None };
+        let place = Place { lang, folder, home, service: None };
         place.home.create()?;
         fs::write(place.home.settings(), SETTINGS)?;
         place.pretend(CALM)?;
@@ -91,6 +92,8 @@ impl Place {
         let mut command = Command::new(std::env::current_exe()?);
         command.args(args).current_dir(&self.folder).stdin(Stdio::null()).stderr(Stdio::null());
         command.env("POWERCREW_HOME", self.home.folder()).env(PRETEND, self.folder.join("memory"));
+        // Under `sudo` the home belongs to somebody else, and a service does not start there.
+        command.env("HOME", &self.folder);
         command.env_remove(JOB_VARIABLE);
         Ok(command)
     }
@@ -182,14 +185,22 @@ fn expect(found: Option<i32>, wanted: i32) -> Result<()> {
     Ok(())
 }
 
-fn read(_place: &mut Place) -> Result<String> {
+fn read(place: &mut Place) -> Result<String> {
     let memory = powercrew_host::memory()?;
     ensure!(memory.demand > 0 && memory.demand < memory.ram * 8 && memory.level <= 100, "{memory:?}");
     let me = std::process::id() as i32;
     ensure!(powercrew_host::Tree::read()?.get(me).is_some(), "this process is not in the list");
     ensure!(powercrew_host::footprint(me).is_some_and(|bytes| bytes > 0), "the memory of a process cannot be read");
     ensure!(powercrew_host::executable(me).is_some(), "the program of a process cannot be read");
-    Ok(format!("{} / {}, {}%", show(memory.demand), show(memory.ram), memory.level))
+    Ok(measured(place.lang, &memory))
+}
+
+fn measured(lang: Lang, memory: &Memory) -> String {
+    let (used, ram, level) = (text::size(lang, memory.demand), text::size(lang, memory.ram), memory.level);
+    lang.pick(
+        format!("{used} of {ram} in use, system level {level}%"),
+        format!("em uso {used} de {ram}, nível do sistema {level}%"),
+    )
 }
 
 fn start(place: &mut Place) -> Result<String> {
@@ -279,6 +290,13 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn what_it_read_is_said_as_people_write_numbers() {
+        let memory = Memory { ram: 36 << 30, demand: 21 << 29, level: 80, swap: 0 };
+        assert_eq!(measured(Lang::En, &memory), "10.5 GB of 36.0 GB in use, system level 80%");
+        assert_eq!(measured(Lang::Pt, &memory), "em uso 10,5 GB de 36,0 GB, nível do sistema 80%");
+    }
 
     #[test]
     fn only_the_leftovers_of_dead_self_tests_are_removed() {

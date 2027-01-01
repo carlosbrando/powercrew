@@ -2,7 +2,6 @@
 //! have a real program behind it?
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use powercrew_core::classify::{AGENTS, SHIMS};
 
@@ -10,6 +9,7 @@ use super::outside::{self, Answer};
 use super::tools::KEYS;
 use super::{Check, Exam, Group, names};
 use crate::connect;
+use crate::launchd::ask_shell;
 use crate::text::Lang;
 
 const GROUP: Group = Group::Shims;
@@ -21,11 +21,11 @@ const PATH_NEXT: &str = "powercrew: path";
 const COMMANDS_NEXT: &str = "powercrew: commands";
 const KEY: &str = "powercrew: key";
 
-/// What a new login shell finds.
+/// What a new terminal finds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Login {
     pub path: Vec<PathBuf>,
-    /// Where it finds each command that can have a link, one per line, in no particular form.
+    /// What each command that can have a link is there: a path, an alias or a function, in the words of the shell.
     commands: Vec<String>,
     /// It gives a key to Claude Code. Which one is not read.
     pub has_key: bool,
@@ -39,16 +39,17 @@ impl Login {
             script += &format!("; command -v {name}");
         }
         script += &format!("; printenv ANTHROPIC_API_KEY > /dev/null && echo '{KEY}'");
-        let mut command = Command::new(shell);
-        command.args(["-lc", &script]).env("PATH", BARE_PATH);
-        KEYS.iter().for_each(|key| {
-            command.env_remove(key);
-        });
-        // The code is that of the last question, so it means nothing.
-        match exam.ask(&mut command) {
-            Answer::Said { text, .. } => Login::read(&text),
-            _ => None,
-        }
+        ask_shell(shell, &script, |command| {
+            command.env("PATH", BARE_PATH);
+            KEYS.iter().for_each(|key| {
+                command.env_remove(key);
+            });
+            // The code is that of the last question, so it means nothing.
+            match exam.ask(command) {
+                Answer::Said { text, .. } => Login::read(&text),
+                _ => None,
+            }
+        })
     }
 
     fn read(text: &str) -> Option<Login> {
@@ -62,9 +63,30 @@ impl Login {
         })
     }
 
-    fn finds(&self, path: &Path) -> bool {
-        self.commands.iter().any(|line| Path::new(line) == path)
+    /// What typing this name leads to.
+    fn leads(&self, name: &str, shims: &Path) -> Leads {
+        match outside::find(name, &self.path) {
+            _ if self.commands.iter().any(|line| is_alias_elsewhere(line, name)) => Leads::ByAlias,
+            Some(path) if path == shims.join(name) => Leads::ToUs,
+            Some(_) => Leads::Elsewhere,
+            None => Leads::Nowhere,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leads {
+    ToUs,
+    Elsewhere,
+    ByAlias,
+    Nowhere,
+}
+
+/// Whether a line says that this name is an alias of something else. One that only adds options still uses the name.
+fn is_alias_elsewhere(line: &str, name: &str) -> bool {
+    let alias = line.strip_prefix("alias ").and_then(|line| line.strip_prefix(name)?.strip_prefix('='));
+    let is_gap = |c: char| c.is_whitespace() || "'\"".contains(c);
+    alias.is_some_and(|alias| !alias.split(is_gap).any(|word| word == name))
 }
 
 /// The links that are in place.
@@ -93,9 +115,9 @@ pub fn connected(exam: &Exam) -> Option<Check> {
     let links = links(exam);
     if links.is_empty() {
         let said = lang.pick(
-            "None yet: only what is run with `powercrew run` waits its turn. \
-             `powercrew connect shell` does it for every heavy command.",
-            "Nenhum ainda: só espera a vez o que é rodado com `powercrew run`. \
+            "In the Terminal, none yet: only what is run with `powercrew run` goes through it. \
+             `powercrew connect shell` does that for every heavy command.",
+            "No Terminal, nenhum ainda: só passa por ele o que é rodado com `powercrew run`. \
              `powercrew connect shell` faz isso com todo comando pesado.",
         );
         return Some(Check::not_checked(GROUP, id, said));
@@ -142,7 +164,22 @@ pub fn programs(exam: &Exam) -> Option<Check> {
 }
 
 pub fn shell(exam: &Exam) -> Option<Check> {
-    order(exam, "shims.shell", &exam.places.shell, exam.login())
+    let id = "shims.shell";
+    if exam.covers_shell() {
+        return order(exam, id, &exam.places.shell, exam.login());
+    }
+    let shell = exam.places.shell.file_name()?.to_str().and_then(outside::plain)?;
+    let said = match exam.lang {
+        Lang::En => format!(
+            "Your shell is `{shell}`, and `powercrew connect` only covers zsh, bash and fish. What you type in it only \
+             goes through Powercrew with `powercrew run`."
+        ),
+        Lang::Pt => format!(
+            "O seu terminal usa o `{shell}`, e o `powercrew connect` só cobre zsh, bash e fish. O que você digita nele \
+             só passa pelo Powercrew com `powercrew run`."
+        ),
+    };
+    Some(Check::not_checked(GROUP, id, said))
 }
 
 /// Many scripts and some agents use this one, whatever shell the person chose.
@@ -161,6 +198,14 @@ pub fn claude(exam: &Exam) -> Option<Check> {
     let lost: Vec<&str> = folders.iter().filter(|one| !one.hooked).map(|one| one.folder.as_str()).collect();
     if folders.is_empty() {
         return None;
+    }
+    if lost.is_empty() && !links(exam).iter().any(|link| SHIMS.contains(link)) {
+        let said = lang.pick(
+            "Claude Code is connected, but no command has a link, so its heavy work does not wait.",
+            "O Claude Code está conectado, mas nenhum comando tem atalho, então o trabalho pesado dele não espera.",
+        );
+        let fix = lang.pick("Run `powercrew connect shell`.", "Rode `powercrew connect shell`.");
+        return Some(Check::attention(GROUP, id, said, fix));
     }
     if lost.is_empty() {
         let list = names(lang, &folders.iter().map(|one| one.folder.as_str()).collect::<Vec<_>>());
@@ -197,20 +242,45 @@ fn order(exam: &Exam, id: &'static str, shell: &Path, login: Option<&Login>) -> 
         return Some(Check::not_checked(GROUP, id, said));
     };
     let shims = exam.home.shims();
-    let around: Vec<&str> = links.into_iter().filter(|name| !login.finds(&shims.join(name))).collect();
-    if around.is_empty() {
-        let said = match lang {
-            Lang::En => format!("A new `{shell}` finds them first."),
-            Lang::Pt => format!("Um `{shell}` novo encontra eles primeiro."),
+    let lead = |wanted| links.iter().copied().filter(|name| login.leads(name, &shims) == wanted).collect::<Vec<_>>();
+    if let Some(name) = lead(Leads::ByAlias).first() {
+        let (said, fix) = match lang {
+            Lang::En => (
+                format!("In a new `{shell}`, `{name}` is an alias of something that does not go through Powercrew."),
+                format!(
+                    "Take the line that starts with `alias {name}=` out of `~/.{shell}rc`, and open a new Terminal window."
+                ),
+            ),
+            Lang::Pt => (
+                format!("Em um `{shell}` novo, `{name}` é um apelido de algo que não passa pelo Powercrew."),
+                format!(
+                    "Tire do `~/.{shell}rc` a linha que começa com `alias {name}=` e abra uma janela nova do Terminal."
+                ),
+            ),
         };
-        return Some(Check::ok(GROUP, id, said));
+        return Some(Check::attention(GROUP, id, said, fix));
     }
-    let list = names(lang, &around);
-    let said = match lang {
-        Lang::En => format!("A new `{shell}` finds another {list} first, so that does not go through Powercrew."),
-        Lang::Pt => format!("Um `{shell}` novo encontra outro {list} primeiro, que não passa pelo Powercrew."),
+    let (elsewhere, nowhere) = (lead(Leads::Elsewhere), lead(Leads::Nowhere));
+    let said = match (elsewhere.is_empty(), nowhere.is_empty(), lang) {
+        (true, true, _) => {
+            let said = match lang {
+                Lang::En => format!("A new `{shell}` finds them first."),
+                Lang::Pt => format!("Um `{shell}` novo encontra eles primeiro."),
+            };
+            return Some(Check::ok(GROUP, id, said));
+        }
+        (true, false, Lang::En) => format!("A new `{shell}` does not find {}.", names(lang, &nowhere)),
+        (true, false, Lang::Pt) => format!("Um `{shell}` novo não encontra {}.", names(lang, &nowhere)),
+        (false, _, Lang::En) => format!(
+            "A new `{shell}` finds another {} first, so that does not go through Powercrew.",
+            names(lang, &elsewhere)
+        ),
+        (false, _, Lang::Pt) => format!(
+            "Um `{shell}` novo encontra outro {} primeiro, que não passa pelo Powercrew.",
+            names(lang, &elsewhere)
+        ),
     };
-    Some(Check::attention(GROUP, id, said, connect_again(lang, &around)))
+    Some(Check::attention(GROUP, id, said, connect_again(lang, &[elsewhere, nowhere].concat())))
 }
 
 #[cfg(test)]
@@ -223,7 +293,22 @@ mod tests {
                     alias cargo=x\npowercrew: key\nbye";
         let login = Login::read(text).unwrap();
         assert_eq!(login.path, [PathBuf::from("/a"), PathBuf::from("/b")]);
-        assert!(login.finds(Path::new("/a/dotnet")) && !login.finds(Path::new("/not/this")) && login.has_key);
+        assert!(login.has_key);
         assert_eq!(Login::read("Welcome back!\n"), None);
+    }
+
+    #[test]
+    fn an_alias_that_only_adds_options_still_uses_the_name() {
+        for (line, elsewhere) in [
+            ("alias claude='claude --continue'", false),
+            ("alias claude='CLAUDE_X=1 claude'", false),
+            ("alias claude=/Users/one/.claude/local/claude", true),
+            ("alias claude='/Users/one/.claude/local/claude --continue'", true),
+            ("alias claudette=x", false),
+            ("/usr/local/bin/claude", false),
+            ("claude", false),
+        ] {
+            assert_eq!(is_alias_elsewhere(line, "claude"), elsewhere, "{line}");
+        }
     }
 }

@@ -16,6 +16,8 @@ libc = "0.2"
 powercrew-core = { path = "crates/core" }
 powercrew-host = { path = "crates/host" }
 proptest = "1.12"
+# With its own SQLite: the one of an older macOS lacks functions that this version calls.
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 # Keeps the order of what the owner wrote in a settings file.
 serde_json = { version = "1", features = ["preserve_order"] }

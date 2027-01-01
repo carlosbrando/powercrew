@@ -10,6 +10,8 @@
 #   POWERCREW_LANG       en or pt, instead of the language of the system
 
 REPOSITORY=https://github.com/carlosbrando/powercrew
+# The oldest one that the release is built for and tried on.
+OLDEST_MACOS=15
 
 # Everything happens in `main`, called on the last line: a download that was cut short does nothing.
 main() {
@@ -28,6 +30,7 @@ main() {
     esac
     refuse_a_folder_in_use
     target=$(target)
+    refuse_an_old_macos
     archive=powercrew-$target.tar.gz
     downloads=$(downloads)
 
@@ -109,6 +112,14 @@ target() {
         "Powercrew does not work on this computer ($system $machine). It works on Macs with Apple silicon and on Linux with a 64-bit Intel or AMD processor." \
         "O Powercrew não funciona neste computador ($system $machine). Ele funciona em Macs com chip da Apple e em Linux com processador Intel ou AMD de 64 bits." ;;
     esac
+}
+
+refuse_an_old_macos() {
+    [ "$system" = Darwin ] || return 0
+    macos=$(sw_vers -productVersion)
+    [ "${macos%%.*}" -ge "$OLDEST_MACOS" ] || fail \
+        "Powercrew needs macOS $OLDEST_MACOS or newer, and this Mac has $macos. Nothing was installed." \
+        "O Powercrew precisa do macOS $OLDEST_MACOS ou mais novo, e este Mac tem o $macos. Nada foi instalado."
 }
 
 # What holds the files of the release.
@@ -201,10 +212,11 @@ switch_to_version() {
         "O Powercrew $version foi instalado, mas depois não abriu."
 }
 
+# Only a convenience. The folder can belong to root, and then the program is called by its whole path.
 link_command() {
     link=$HOME/.local/bin/powercrew
     if [ -d "$HOME/.local/bin" ] && [ ! -e "$link" ] && [ ! -L "$link" ]; then
-        ln -s "$home/bin/powercrew" "$link"
+        ln -s "$home/bin/powercrew" "$link" 2>/dev/null || true
     fi
 }
 

@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -11,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::launchd::leave_terminal;
 use crate::paths::{launch_agent, user_home};
 
 /// The most output that is kept. No question here has a long answer.
@@ -106,10 +106,10 @@ pub fn plain(line: &str) -> Option<&str> {
 /// and names tend to be.
 pub fn ask(command: &mut Command, patience: Duration) -> Answer {
     let deadline = Instant::now() + patience;
-    // A group of its own, so that whatever it starts can be ended with it. Not in a project, because some tools look
-    // for settings in the current folder.
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).current_dir("/").process_group(0);
-    let Ok(mut child) = command.spawn() else { return Answer::Broken };
+    // Not in a project, because some tools look for settings in the current folder.
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).current_dir("/");
+    // Its session is also a group, so whatever it starts can be ended with it.
+    let Ok(mut child) = leave_terminal(command).spawn() else { return Answer::Broken };
     let mut output = child.stdout.take().expect("the output is piped");
     let kept = Arc::new(Mutex::new(Vec::new()));
     let (done, over) = mpsc::channel();

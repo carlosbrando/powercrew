@@ -11,11 +11,30 @@
 One program does everything. `powercrew run` asks for a turn, starts the command as its own child and stays with it. The
 service only counts turns, so replacing or losing it does not touch the work.
 
+The command is the first one of that name in `PATH` that is not ours, as it would be without Powercrew. The path that was
+written down by `powercrew connect shell` is only for programs that were started without the `PATH` of a shell.
+
 | Crate | What is in it |
 |---|---|
 | `crates/core` | The rules. No clock, no files, no system calls, so a test can play a whole night in a millisecond |
 | `crates/host` | Reads the computer and signals processes, on macOS and Linux |
 | `crates/powercrew` | The program: command line, service, watcher, shims, hook, installer |
+
+## In front of a command
+
+**Shims** have the names of the heavy programs and come first in `PATH`, through the start-up files of zsh, bash and fish.
+A shim looks for the real program, asks for a turn when the work is heavy, and steps aside otherwise. What was open before
+keeps its old `PATH`, and nothing waits there.
+
+**The hook** sees what Claude Code is about to run. It sends heavy work to the background, where it can wait, and leaves
+its text as it is, because the shim of that name does the waiting. So the rules, the aliases and the `PATH` of the owner go
+on deciding. A program called by its path, or declared by a project, has no shim. It gets `powercrew run --` in front, but
+only where nobody is asked about commands and no rule is about that program. Where there may be a rule that the hook
+cannot read, it leaves the command alone.
+
+**Patience**: a command that an agent is looking at gives up its wait after 90 seconds, before the agent gives up on it.
+One in the background waits for as long as it takes. The hook tells them apart with a mark: an empty file with the name of
+the session, which counts for a minute.
 
 ## Two meters
 
@@ -27,8 +46,8 @@ what you use + what is promised to jobs + this job ≤ RAM − slack
 ```
 
 What a job may need is the largest of its last five runs plus 10%. Before the first run it is a careful guess for its
-kind. A run that failed or was cut short only teaches when it used more than was known or guessed: five tests that did
-not compile must not teach that testing is cheap.
+kind. A run that failed, was cut short or was seen in part, because the service restarted, only teaches when it used more
+than was known or guessed: five tests that did not compile must not teach that testing is cheap.
 
 The slack starts at 20% of the RAM, and never below 4 GB. A job that needs more than what is left, and still fits on this
 computer, waits until nothing else runs and then has half of the slack too.
@@ -45,11 +64,23 @@ computer, waits until nothing else runs and then has half of the slack too.
 A computer can stay yellow for hours because of what its owner does. So after 10 minutes yellow only spaces work out: one
 job at a time starts, if demand says that it fits. Heat works the same way.
 
-The last job running is never paused: with everybody paused, nobody would ever give memory back. A paused job goes on
-after 5 seconds of green or 30 of calm yellow. After 15 minutes it is ended and goes back in line, if doing it again is
-harmless. Work that cannot be repeated stays paused.
+The last job running is never paused: with everybody paused, nobody would ever give memory back. A script that only waits
+for somebody in line does not count as running. A paused job goes on after 5 seconds of green or 30 of calm yellow. After
+15 minutes it is ended and goes back in line, if doing it again is harmless. Work that cannot be repeated stays paused.
 
 Red ends work that can be repeated first. A job is put back in line twice, and then given up.
+
+## Running again
+
+A job that was ended starts from the beginning, and nobody may take two runs for one. So it only goes back in line when
+
+- its kind says `repeatable`. `cargo run`, `dotnet run` and `swift run` start a program of the project, about which
+  nothing is known, and are never repeated, unless they have a kind of their own that says so;
+- its input is the keyboard or nothing. What comes from a file, a pipe or a socket is only there once;
+- its output can be explained or taken back. In a terminal, or in the same file as the errors, what we say about it stands
+  between the two runs. A file of its own is cut back to the length it had. What went into a pipe may have been read.
+
+All other work that is ended for memory gives 75 and says that it did not finish.
 
 ## Disk
 
@@ -68,10 +99,24 @@ small ones cannot starve it.
 
 A build script that takes a turn and calls Unity, which asks for a turn, would wait for itself. So a job inside a job uses
 what its parent already holds, and only what goes beyond that has to fit. A script that starts several at once lends each
-thing to one of them at a time. Where a process stands in the tree counts more than what it says about itself.
+thing to one of them at a time. A command belongs to the innermost job above it, and it names that job itself, for when
+the job has yet to come back after a restart.
 
 An agent is a container. It is counted, it never waits in line and it is never paused. What it starts asks for a turn of
-its own.
+its own. When a script with a turn calls the agent, what the agent starts also uses what the script holds. Such a script
+is not paused or ended for memory either, because the agent would stop with it. The work that they start is. `powercrew
+stop` ends an agent that was started with `--detach`. One that somebody has open is theirs to close.
+
+## Asking to stop
+
+Many programs save their work when they are asked to stop, and leave at once when they are asked twice. So a request goes
+once to everybody who is there at that moment, and not to what they start to put the work away. What is below another
+`powercrew run` hears it from that one.
+
+- Ctrl-C reached everybody in the terminal already. The same signal from a program did not, and is passed on.
+- Without a group of its own, as in a terminal, the command may have heard the request together with us. It hears it from
+  us if it is still there 2 seconds later.
+- A command that is ended for memory or with `powercrew stop` has 5 seconds.
 
 ## What did not ask
 
@@ -83,24 +128,26 @@ without a turn is counted from then on, and never touched. Your own Unity window
 `unity open --batchmode` is over in a minute and leaves an Editor behind for hours. The turn goes to that Editor.
 
 - Commands that work inside an open Editor (`unity recompile`, `unity command`, `unity job wait`) need no turn, and the
-  Editor is in use for as long as they run. `unity build --target` and `unity run --command` go through it too, and take
-  a turn that costs little.
+  Editor is in use for as long as they run, also after a restart of the service. `unity build --target` and
+  `unity run --command` go through it too, and take a turn that costs little.
 - After 15 idle minutes it is asked to close, if there is nothing to save. When memory is short or somebody waits for
-  what it holds, 2 minutes are enough. This happens in the modes `queue` and `full`.
+  what it holds, 2 minutes are enough. This happens in the modes `queue` and `full`, also to an Editor that a script left
+  open.
 - An Editor used through `unity mcp` looks idle from here, because that connection is always open.
 
 ## When things break
 
 | What happens | What follows |
 |---|---|
-| The service stops or gets stuck | Running work goes on. Work in line waits 10 seconds for it, then runs one at a time. While observing, it just runs |
-| The service comes back | Watchers present their jobs again, with the same numbers. For 5 seconds nothing new starts |
+| The service stops or gets stuck | Running work goes on. Work in line waits 10 seconds for it, then runs one at a time. So does what a job starts, next to the job itself. While observing, it just runs |
+| The service comes back | Watchers present their jobs again, with the same numbers. For 5 seconds nothing new starts, and whoever asks is taken in after them |
 | The service dies with a job paused | The job resumes by itself after 30 seconds of silence |
-| A watcher dies | The service ends the command it was watching |
+| A watcher dies | The service ends the command it was watching, also when the watcher was ending it or the service was away |
 | A sandbox blocks the socket | The command runs at once, and is counted by looking at the processes |
-| The database is damaged | It is put aside and a new one begins. If there is no disk for it, nothing is remembered until the next start |
-| The settings have a mistake | A service that is running keeps what it had. Otherwise the starting settings are used, and it says so |
+| The database is damaged | It is put aside and a new one begins, and those 5 seconds let the running jobs be known again. If there is no disk for it, nothing is remembered until the next start |
+| The settings have a mistake | A service that is running keeps what it had. One that starts then uses the starting settings, which only observe. Every command says in which line the mistake is |
 | Whoever asked gives up while the job is being ended | It does not go back in line |
+| The disk is full when a detached job ends | The result takes the place that was kept for it, or waits 10 minutes for room |
 
 ## What it cannot do
 
@@ -108,4 +155,10 @@ without a turn is counted from then on, and never touched. Your own Unity window
 - A process that grows by gigabytes in less than a second may win against a check every second.
 - The first run of a new kind of work is a guess.
 - Swap that grows by less than 128 MB per minute does not count as growing.
+- An alias of yours that leads to a path, which is usual for Blender, goes around the shim, so that work does not wait.
+- When the heavy part of a line in the background starts after more than a minute, its wait is short like that of any
+  other command of an agent.
 - Something stopped with Ctrl-Z in a terminal keeps its turn until it goes on.
+- When two commands write to the same file and one of them runs again, cutting the file back also takes what the other one
+  wrote after that.
+- On macOS, `kill -INT` from another window looks like Ctrl-C, and is not passed on.

@@ -8,7 +8,7 @@ use std::{fs, io};
 use anyhow::{Context, Result, anyhow, bail};
 use powercrew_core::governor::{Limits, Mode};
 use powercrew_core::kinds::{KindSettings, Kinds};
-use powercrew_core::units::{Size, Span};
+use powercrew_core::units::{Size, Span, Unreadable};
 use powercrew_core::{Millis, SECOND};
 use serde::Deserialize;
 
@@ -102,8 +102,9 @@ impl Settings {
         Settings::load(home).unwrap_or_else(|error| {
             let settings = Settings::starting(home);
             let for_now = settings.lang().pick(
-                "until it is fixed, the starting settings count",
-                "até ser consertado, valem as configurações iniciais",
+                "until it is fixed, a service that is running keeps what it had, and one that starts now only observes",
+                "até ser consertado, o serviço que já está rodando continua com o que tinha, e um que ligar agora só \
+                 observa",
             );
             text::say(format!("{error:#}; {for_now}"));
             settings
@@ -112,8 +113,7 @@ impl Settings {
 
     /// What counts when the file cannot be used.
     pub fn starting(home: &Home) -> Settings {
-        let language = read(&home.settings()).ok().and_then(|text| language_in(&text));
-        Settings { broken: true, language, ..Settings::default() }
+        Settings { broken: true, language: chosen_language(home), ..Settings::default() }
     }
 
     /// Whether every file that counts in this folder could be read.
@@ -167,12 +167,25 @@ impl Settings {
     }
 }
 
+/// The language of the owner, for what is said before the settings were read or about them.
+pub fn language(home: &Home) -> Lang {
+    Lang::choose(chosen_language(home))
+}
+
+fn chosen_language(home: &Home) -> Option<Lang> {
+    language_in(&read(&home.settings()).ok()?)
+}
+
 /// The text of the file, which is empty when there is none.
 fn read(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        other => other.with_context(|| format!("cannot read {}", name_of(path))),
+        other => other.with_context(|| cannot_read(Lang::choose(None), &name_of(path))),
     }
+}
+
+fn cannot_read(lang: Lang, file: &str) -> String {
+    lang.pick(format!("cannot read {file}"), format!("não deu para ler o {file}"))
 }
 
 /// The language that a file asks for, even when the rest of it cannot be read. The mistake is then said in it.
@@ -204,23 +217,56 @@ fn project_kinds(lang: Lang, path: &Path) -> Result<BTreeMap<String, KindSetting
             format!("o {PROJECT_FILE} passa de {limit} KB, então não foi lido"),
         ));
     }
-    let text = fs::read_to_string(path).with_context(|| format!("cannot read {PROJECT_FILE}"))?;
+    let text = fs::read_to_string(path).with_context(|| cannot_read(lang, PROJECT_FILE))?;
     let file: File =
         toml::from_str(&text).map_err(|error| mistake(lang, path, &text, error.span(), error.message()))?;
     check_names(lang, path, &file.kinds)?;
     Ok(file.kinds)
 }
 
-/// Where the mistake is and what the parser says about it. The line itself is not repeated: it can be private, and in a
-/// project it can hold orders for the terminal.
+/// Where the mistake is, what to write there and what the parser says about it. The line itself is not repeated: it
+/// can be private, and in a project it can hold orders for the terminal.
 fn mistake(lang: Lang, path: &Path, text: &str, span: Option<Range<usize>>, message: &str) -> anyhow::Error {
     let before = text.as_bytes().iter().take(span.map_or(0, |span| span.start));
     let line = 1 + before.filter(|byte| **byte == b'\n').count();
-    let (file, message) = (name_of(path), plain(message));
+    let (file, correction) = (name_of(path), correction(lang, &plain(message)));
     anyhow!(lang.pick(
-        format!("{file} has a mistake in line {line}: {message}"),
-        format!("o {file} tem um erro na linha {line}: {message}"),
+        format!("{file} has a mistake in line {line}: {correction}"),
+        format!("o {file} tem um erro na linha {line}: {correction}"),
     ))
+}
+
+/// What to do about a mistake, followed by the words of the parser, which only knows English.
+fn correction(lang: Lang, message: &str) -> String {
+    if let Some(wrong) = [Unreadable::Size, Unreadable::Duration].into_iter().find(|wrong| message == wrong.to_string())
+    {
+        return text::unreadable(lang, wrong).to_owned();
+    }
+    if message.starts_with("unknown ")
+        && let Some((unknown, accepted)) = message.split_once(", expected ")
+    {
+        let accepted = accepted.trim_start_matches("one of ").replace(" or ", lang.pick(" or ", " ou "));
+        return format!("{} {accepted} ({unknown})", lang.pick("this can only be", "aqui só vale"));
+    }
+    let what_to_do = match message {
+        "duplicate key" => lang.pick("this was already written above", "isto já foi escrito mais acima"),
+        _ if message.starts_with("string values must be quoted") => {
+            lang.pick("the value has to be between quotes, like \"8GB\"", "o valor precisa de aspas, como \"8GB\"")
+        }
+        // What the parser says about every word that starts with a `t` or an `f`.
+        _ if message.starts_with("invalid boolean") => lang.pick(
+            "a word has to be between quotes, and only true and false go without",
+            "uma palavra precisa de aspas, e só true e false ficam sem",
+        ),
+        _ if message.ends_with("expected a boolean") => {
+            lang.pick("this has to be true or false, without quotes", "aqui só vale true ou false, sem aspas")
+        }
+        _ if message.ends_with("expected u32") => {
+            lang.pick("this has to be a whole number, without quotes", "aqui vai um número inteiro, sem aspas")
+        }
+        _ => lang.pick("check the quotes, the `=` and the brackets", "confira as aspas, o `=` e os colchetes"),
+    };
+    format!("{what_to_do} ({message})")
 }
 
 /// These names are shown on terminals and written to the database.
@@ -257,7 +303,8 @@ pub fn change(home: &Home, key: &str, value: impl Into<toml_edit::Value>) -> Res
         }
         None => document[key] = toml_edit::value(value),
     }
-    write_atomically(&path, &document.to_string()).with_context(|| format!("cannot write {}", name_of(&path)))
+    write_atomically(&path, &document.to_string())
+        .with_context(|| format!("{} {}", lang.pick("cannot write", "não deu para escrever o"), name_of(&path)))
 }
 
 #[cfg(test)]
@@ -318,7 +365,8 @@ mod tests {
         assert!(said(unfinished).contains("in line 3: "), "{}", said(unfinished));
         let change = format!("{:#}", change(&home, "mode", "off").unwrap_err());
         assert!(change.starts_with("config.toml has a mistake in line 3: ") && !change.contains("secret"), "{change}");
-        assert!(said("\n\"\\u001b[2J\" = 1").contains("line 2: unknown field `?[2J`"));
+        let unknown = said("\n\"\\u001b[2J\" = 1");
+        assert!(unknown.contains("in line 2: ") && unknown.contains("(unknown field `?[2J`)"), "{unknown}");
         assert!(said("mode = \"off\"\n[kinds.x]\nmemory = \"8 cats\"").contains("in line 3: "));
     }
 
@@ -338,6 +386,33 @@ mod tests {
         ] {
             assert_eq!(language_in(text), language, "{text}");
         }
+    }
+
+    /// What to write comes before the words of the parser, which are always in English.
+    #[test]
+    fn a_mistake_says_what_to_write_in_its_place() {
+        let (_place, home) = home();
+        for (text, portuguese) in [
+            ("mode = \"fila\"", "aqui só vale `off`, `observe`, `queue`, `full` (unknown variant `fila`)"),
+            ("mode = full", "uma palavra precisa de aspas, e só true e false ficam sem (invalid boolean"),
+            ("limits.slack = 8GB", "o valor precisa de aspas, como \"8GB\" (string values must be quoted"),
+            ("keep_awake = \"sim\"", "aqui só vale true ou false, sem aspas (invalid type"),
+            ("limits.agents = \"6\"", "aqui vai um número inteiro, sem aspas (invalid type"),
+            ("limits.slack = \"10 gigas\"", "isto não é um tamanho; escreva como \"8GB\" ou \"512MB\""),
+            ("limits.slack = true", "isto não é um tamanho; escreva como \"8GB\" ou \"512MB\""),
+            ("waits.agent = \"já\"", "isto não é um tempo; escreva como \"90s\" ou \"10m\""),
+            ("language = \"en\"", "isto já foi escrito mais acima (duplicate key)"),
+            ("[limits", "confira as aspas, o `=` e os colchetes (unclosed table, expected `]`)"),
+        ] {
+            fs::write(home.settings(), format!("language = \"pt\"\n{text}")).unwrap();
+            let said = format!("{:#}", Settings::load(&home).unwrap_err());
+            assert!(said.starts_with("o config.toml tem um erro na linha 2: "), "{text}: {said}");
+            assert!(said.contains(portuguese), "{text}: {said}");
+        }
+        assert_eq!(
+            correction(Lang::Pt, "unknown variant `fr`, expected `en` or `pt`"),
+            "aqui só vale `en` ou `pt` (unknown variant `fr`)"
+        );
     }
 
     #[test]

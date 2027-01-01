@@ -9,6 +9,23 @@ use crate::Millis;
 pub const MB: u64 = 1 << 20;
 pub const GB: u64 = 1 << 30;
 
+/// A text that should have been a size or a duration. This crate has no language, so whoever shows it to people says it
+/// in theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    Size,
+    Duration,
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Unreadable::Size => "not a size",
+            Unreadable::Duration => "not a duration",
+        })
+    }
+}
+
 /// A size in a settings file: `"8GB"`, `"512MB"` or a plain number of bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Size(pub u64);
@@ -27,12 +44,12 @@ impl<'de> Deserialize<'de> for Size {
             Number(u64),
             Text(String),
         }
-        match Raw::deserialize(deserializer)? {
-            Raw::Number(bytes) => Ok(Size(bytes)),
-            Raw::Text(text) => size(&text).map(Size).ok_or_else(|| {
-                serde::de::Error::custom(format!("`{text}` is not a size; write it like \"8GB\" or \"512MB\""))
-            }),
-        }
+        let bytes = match Raw::deserialize(deserializer) {
+            Ok(Raw::Number(bytes)) => Some(bytes),
+            Ok(Raw::Text(text)) => size(&text),
+            Err(_) => None,
+        };
+        bytes.map(Size).ok_or_else(|| serde::de::Error::custom(Unreadable::Size))
     }
 }
 
@@ -48,13 +65,12 @@ impl<'de> Deserialize<'de> for Span {
             Seconds(u64),
             Text(String),
         }
-        let text = match Raw::deserialize(deserializer)? {
-            Raw::Seconds(seconds) => seconds.to_string(),
-            Raw::Text(text) => text,
+        let span = match Raw::deserialize(deserializer) {
+            Ok(Raw::Seconds(seconds)) => seconds.checked_mul(1_000),
+            Ok(Raw::Text(text)) => duration(&text),
+            Err(_) => None,
         };
-        duration(&text).map(Span).ok_or_else(|| {
-            serde::de::Error::custom(format!("`{text}` is not a duration; write it like \"90s\" or \"5m\""))
-        })
+        span.map(Span).ok_or_else(|| serde::de::Error::custom(Unreadable::Duration))
     }
 }
 
@@ -155,7 +171,10 @@ mod tests {
             let text = toml::to_string(&File { memory: Size(bytes) }).unwrap();
             assert_eq!(toml::from_str::<File>(&text).unwrap().memory.0, bytes, "{text}");
         }
-        assert!(toml::from_str::<File>("memory = \"lots\"").unwrap_err().to_string().contains("8GB"));
+        for wrong in ["\"lots\"", "true"] {
+            let error = toml::from_str::<File>(&format!("memory = {wrong}")).unwrap_err();
+            assert_eq!(error.message(), Unreadable::Size.to_string(), "{wrong}");
+        }
     }
 
     #[test]

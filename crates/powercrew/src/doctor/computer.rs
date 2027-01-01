@@ -169,12 +169,15 @@ pub fn color(exam: &Exam) -> Option<Check> {
     let (english, portuguese) = match color {
         Color::Green => {
             let said = match lang {
-                Lang::En => format!("Memory is {name}: heavy work may start."),
-                Lang::Pt => format!("A memória está no {name}: trabalho pesado pode começar."),
+                Lang::En => format!("Memory is {name}: it is not running short."),
+                Lang::Pt => format!("A memória está no {name}: não está faltando."),
             };
             return Some(Check::ok(GROUP, id, said));
         }
-        Color::Yellow => ("heavy work waits longer to start", "trabalho pesado espera mais para começar"),
+        Color::Yellow if exam.holds() => {
+            ("heavy work waits longer to start", "trabalho pesado espera mais para começar")
+        }
+        Color::Yellow => ("there is little to spare", "há pouca sobra"),
         Color::Orange => ("it is running short", "está faltando"),
         Color::Red => ("it is almost gone", "está quase acabando"),
     };
@@ -183,8 +186,8 @@ pub fn color(exam: &Exam) -> Option<Check> {
         Lang::Pt => format!("A memória está no {name}: {portuguese}."),
     };
     let fix = lang.pick(
-        "Close what you are not using: a Unity window, the browser or an agent.",
-        "Feche o que não estiver usando: uma janela do Unity, o navegador ou um agente.",
+        "Save your work and close what you are not using: a Unity window, the browser or an agent that is done.",
+        "Salve e feche o que não estiver usando: uma janela do Unity, o navegador ou um agente que já acabou.",
     );
     Some(Check::attention(GROUP, id, said, fix))
 }
@@ -228,16 +231,28 @@ pub fn disk(exam: &Exam) -> Option<Check> {
         let missing = size(lang, missing);
         match lang {
             Lang::En => format!(
-                "Free at least {missing}. The largest things are usually in Apple menu > System Settings > \
+                "Free at least {missing}. To see what takes the most: Apple menu > System Settings > \
                  General > Storage."
             ),
             Lang::Pt => format!(
-                "Libere pelo menos {missing}. O que mais ocupa costuma estar em menu Apple > Ajustes do Sistema > \
+                "Libere pelo menos {missing}. Para ver o que mais ocupa: menu Apple > Ajustes do Sistema > \
                  Geral > Armazenamento."
             ),
         }
     };
-    Some(if disk.free < limits.disk_floor {
+    Some(if disk.free < limits.disk_floor && !exam.holds() {
+        let said = match lang {
+            Lang::En => format!(
+                "{free} of disk are free, and {floor} should stay free. In the modes `queue` and `full`, heavy work \
+                 would not start."
+            ),
+            Lang::Pt => format!(
+                "Há {free} livres no disco, e deviam sobrar {floor}. Nos modos `queue` e `full`, trabalho pesado não \
+                 começaria."
+            ),
+        };
+        Check::attention(GROUP, id, said, clean(limits.disk_floor - disk.free))
+    } else if disk.free < limits.disk_floor {
         let said = match lang {
             Lang::En => format!("{free} of disk are free, and {floor} have to stay free: heavy work does not start."),
             Lang::Pt => {
@@ -268,15 +283,14 @@ pub fn disk(exam: &Exam) -> Option<Check> {
 
 pub fn heat(exam: &Exam) -> Option<Check> {
     let (lang, id) = (exam.lang, "computer.heat");
+    let hot = lang.pick("It is so hot that it is slowing itself down.", "Está tão quente que o Mac ficou mais lento.");
+    let waits = lang.pick("Heavy work waits until it cools.", "Trabalho pesado espera ele esfriar.");
     Some(match exam.machine().hot {
         Some(false) => Check::ok(GROUP, id, lang.pick("It is not too hot.", "Não está quente demais.")),
         Some(true) => Check::attention(
             GROUP,
             id,
-            lang.pick(
-                "It is so hot that it is slowing itself down. Heavy work waits until it cools.",
-                "Está tão quente que o Mac ficou mais lento. Trabalho pesado espera ele esfriar.",
-            ),
+            if exam.holds() { format!("{hot} {waits}") } else { hot.to_owned() },
             lang.pick(
                 "Put it on a hard surface, away from the sun, with the vents free.",
                 "Deixe o Mac numa superfície dura, longe do sol e com as saídas de ar livres.",

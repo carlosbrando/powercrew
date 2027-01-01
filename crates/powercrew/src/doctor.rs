@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use powercrew_core::governor::Limits;
+use powercrew_core::governor::{Limits, Mode};
 use powercrew_core::proto::Picture;
 use serde::Serialize;
 
@@ -44,6 +44,7 @@ const AT_MOST: Duration = Duration::from_secs(13);
 const LOOKS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3)];
 
 const CHECKS: &[fn(&Exam) -> Option<Check>] = &[
+    service::command,
     service::installed,
     service::running,
     service::same_version,
@@ -205,9 +206,25 @@ impl<'a> Exam<'a> {
         self.picture.get_or_init(|| client::look(self.home))
     }
 
-    /// What a new login shell finds.
+    /// The mode of the service, when it answers.
+    fn mode(&self) -> Option<Mode> {
+        self.picture().as_ref().ok().map(|picture| picture.mode)
+    }
+
+    /// Whether heavy work waits for the computer. Without the service nobody looks at the disk or at the heat.
+    fn holds(&self) -> bool {
+        self.mode() >= Some(Mode::Queue)
+    }
+
+    /// Whether `connect` knows how to put our links in front of what this person types.
+    fn covers_shell(&self) -> bool {
+        ["zsh", "bash", "fish"].iter().any(|name| self.places.shell.ends_with(name))
+    }
+
+    /// What a new terminal finds. A shell that we cannot talk to gives its place to the one of the scripts.
     fn login(&self) -> Option<&Login> {
-        self.login.get_or_init(|| Login::open(self, &self.places.shell)).as_ref()
+        let shell = if self.covers_shell() { &self.places.shell } else { &self.places.bash };
+        self.login.get_or_init(|| Login::open(self, shell)).as_ref()
     }
 
     /// The limits in use: those of the service, or those that suit this computer.

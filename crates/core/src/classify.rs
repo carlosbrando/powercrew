@@ -7,8 +7,8 @@ use crate::kinds::{AGENT, Kinds};
 /// What a command line amounts to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Light, or not ours to judge: it runs right away.
-    Light,
+    /// Light, or not ours to judge: it runs right away. The kind is there when the settings say that it is light.
+    Light { kind: Option<String> },
     /// It talks to an Editor that is already open. It runs right away, and it shows that Editor is in use.
     Uses { project: Option<String> },
     /// It waits for its turn. With `joins`, it goes through the Editor that has the project open, when there is one.
@@ -18,6 +18,8 @@ pub enum Class {
 }
 
 impl Class {
+    const LIGHT: Class = Class::Light { kind: None };
+
     fn heavy(kind: &str) -> Class {
         Class::Heavy { kind: kind.to_owned(), project: None, joins: false }
     }
@@ -42,18 +44,32 @@ fn has(args: &[&str], flags: &[&str]) -> bool {
     args.iter().any(|arg| flags.iter().any(|flag| arg.eq_ignore_ascii_case(flag)))
 }
 
+/// What is for the program itself. What follows `--` is for another one.
+fn own<'a, 'b>(args: &'b [&'a str]) -> &'b [&'a str] {
+    args.split(|arg| *arg == "--").next().unwrap_or_default()
+}
+
 /// Judges a command by its program and arguments, as typed.
 pub fn command(kinds: &Kinds, program: &str, args: &[&str]) -> Class {
-    if let Some(kind) = declared(kinds, program, args) {
-        return if kinds.get(&kind).heavy { Class::heavy(&kind) } else { Class::Light };
+    let class = match declared(kinds, program, args) {
+        Some(kind) => Class::heavy(&kind),
+        None => known(file_name(program), args),
+    };
+    match class {
+        Class::Heavy { kind, .. } if !kinds.get(&kind).heavy => Class::Light { kind: Some(kind) },
+        class => class,
     }
-    if asks_about_itself(file_name(program), args) {
-        return Class::Light;
+}
+
+/// Judges the programs that everybody has, without looking at the settings.
+fn known(program: &str, args: &[&str]) -> Class {
+    if asks_about_itself(program, args) {
+        return Class::LIGHT;
     }
-    match file_name(program) {
+    match program {
         "unity" => unity(args),
         "Unity" => editor(args),
-        "blender" | "Blender" if has(args, &["-b", "--background"]) => Class::heavy("blender"),
+        "blender" | "Blender" if !has_window(args) => Class::heavy("blender"),
         "xcodebuild" => xcodebuild(args),
         "dotnet" => dotnet(args),
         "cargo" => cargo(args),
@@ -62,18 +78,30 @@ pub fn command(kinds: &Kinds, program: &str, args: &[&str]) -> Class {
         }
         "claude" => claude(args),
         "codex" => codex(args),
-        _ => Class::Light,
+        _ => Class::LIGHT,
     }
 }
 
-/// Whether the program only shows its help or its version. What follows `--`, or the name of what `swift run` starts, is
-/// for another program: `blender -b hut.blend -P render.py -- -h 1080` is a render.
+/// Whether the program only shows its help or its version. What follows the name of what `swift run` starts is for
+/// another program, and so is what follows `--`: `blender -b hut.blend -P render.py -- -h 1080` is a render.
 fn asks_about_itself(program: &str, args: &[&str]) -> bool {
+    let questions: &[&str] = match program {
+        // The Editor leaves every word to the method that it runs, and agents take a text.
+        "Unity" | "claude" | "codex" => return false,
+        // There `--version` says which one to install.
+        "cargo" if cargo_words(args).0 == Some("install") => &["--help", "-h"],
+        "dotnet" => &["--help", "-h", "-?", "/?", "--version", "-version", "/version"],
+        _ => &["--help", "-h", "--version"],
+    };
     let names_a_tool =
         |index: usize| program == "swift" && args[0] == "run" && index > 0 && !args[index].starts_with('-');
-    let own = args.iter().enumerate().take_while(|(index, arg)| **arg != "--" && !names_a_tool(*index));
-    !matches!(program, "claude" | "codex")
-        && own.into_iter().any(|(_, arg)| matches!(*arg, "--help" | "-h" | "--version"))
+    let asked = own(args).iter().enumerate().take_while(|(index, _)| !names_a_tool(*index));
+    asked.into_iter().any(|(_, arg)| questions.contains(arg))
+}
+
+/// Whether a person sees this Blender.
+fn has_window(args: &[&str]) -> bool {
+    !has(own(args), &["-b", "--background"])
 }
 
 /// The kind whose settings name this command. An entry such as `tools/bake.py` matches by the end of the path, and
@@ -93,33 +121,33 @@ fn declared(kinds: &Kinds, program: &str, args: &[&str]) -> Option<String> {
 
 /// The Unity command line tool.
 fn unity(args: &[&str]) -> Class {
-    let ours: Vec<&str> = args.iter().take_while(|arg| **arg != "--").copied().collect();
-    let words: Vec<&str> = positional(&ours);
-    let flag = option(&ours, "--project-path").map(str::to_owned);
+    let ours = own(args);
+    let words = positional(ours);
+    let flag = option(ours, "--project-path").map(str::to_owned);
     let (verb, rest) = match words.as_slice() {
         ["projects", "audit", ..] => return Class::Uses { project: flag },
         ["projects", verb @ ("open" | "upgrade"), rest @ ..]
         | ["watch", verb @ "test", rest @ ..]
         | [verb, rest @ ..] => (*verb, rest),
-        [] => return Class::Light,
+        [] => return Class::LIGHT,
     };
     let project = flag.clone().or_else(|| rest.first().map(|word| (*word).to_owned()));
-    let plays = option(&ours, "--mode").is_some_and(|mode| mode.eq_ignore_ascii_case("playmode"));
+    let plays = option(ours, "--mode").is_some_and(|mode| mode.eq_ignore_ascii_case("playmode"));
     let heavy =
         |kind: &str, project: Option<String>, joins: bool| Class::Heavy { kind: kind.to_owned(), project, joins };
     match verb {
         "test" => heavy(if plays { "playmode" } else { "unity" }, project, false),
-        "run" => heavy("unity", project, option(&ours, "--command").is_some()),
+        "run" => heavy("unity", project, option(ours, "--command").is_some()),
         "upgrade" => heavy("unity", project, false),
-        "build" if has(&ours, &["--list-targets", "--list-profiles"]) || rest.first() == Some(&"run") => Class::Light,
-        "build" => heavy("unity", project, option(&ours, "--target").is_some()),
+        "build" if has(ours, &["--list-targets", "--list-profiles"]) || rest.first() == Some(&"run") => Class::LIGHT,
+        "build" => heavy("unity", project, option(ours, "--target").is_some()),
         "assets" if matches!(rest.first(), Some(&("import" | "export"))) => heavy("unity", flag, false),
         // Without `--batchmode` this is a person opening their own window: never in line, never closed by us.
-        "open" if has(&ours, &["--batchmode"]) => heavy("unity", project, false),
+        "open" if has(ours, &["--batchmode"]) => heavy("unity", project, false),
         // These work inside an Editor that is already open, and fail without one.
         "recompile" => Class::Uses { project },
         "command" | "cmd" | "request" | "list" | "status" | "job" => Class::Uses { project: flag },
-        _ => Class::Light,
+        _ => Class::LIGHT,
     }
 }
 
@@ -191,7 +219,7 @@ fn positional<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// The Editor itself, started by its own path.
 fn editor(args: &[&str]) -> Class {
     if !has(args, &["-batchmode"]) {
-        return Class::Light;
+        return Class::LIGHT;
     }
     let play = option(args, "-testPlatform").is_some_and(|mode| mode.eq_ignore_ascii_case("playmode"));
     let kind = if play { "playmode" } else { "unity" };
@@ -218,7 +246,7 @@ fn xcodebuild(args: &[&str]) -> Class {
         "-help",
         "-usage",
     ];
-    if has(args, ASKS) { Class::Light } else { Class::heavy("xcode") }
+    if has(args, ASKS) { Class::LIGHT } else { Class::heavy("xcode") }
 }
 
 fn dotnet(args: &[&str]) -> Class {
@@ -226,11 +254,12 @@ fn dotnet(args: &[&str]) -> Class {
         Some(&("build" | "test" | "run" | "publish" | "pack" | "msbuild" | "vstest" | "watch")) => {
             Class::heavy("dotnet")
         }
-        _ => Class::Light,
+        _ => Class::LIGHT,
     }
 }
 
-fn cargo(args: &[&str]) -> Class {
+/// The subcommand of cargo and the word after it.
+fn cargo_words<'a>(args: &[&'a str]) -> (Option<&'a str>, Option<&'a str>) {
     let mut words = args.iter().copied().skip_while(|arg| arg.starts_with('+'));
     let verb = loop {
         match words.next() {
@@ -241,12 +270,32 @@ fn cargo(args: &[&str]) -> Class {
             other => break other,
         }
     };
+    (verb, words.next())
+}
+
+/// Whether the tool starts a program that somebody wrote, such as the one of the project. What that one does is not
+/// known, and it can do harm when it happens twice.
+pub fn runs_their_program(tool: &str, args: &[&str]) -> bool {
+    match file_name(tool) {
+        "cargo" => matches!(cargo_words(args).0, Some("run" | "r")),
+        "dotnet" => matches!(args.first(), Some(&("run" | "watch"))),
+        "swift" => args.first() == Some(&"run"),
+        _ => false,
+    }
+}
+
+fn cargo(args: &[&str]) -> Class {
     const HEAVY: &[&str] = &[
         "build", "b", "test", "t", "run", "r", "check", "c", "clippy", "bench", "doc", "d", "install", "nextest",
         "rustc", "rustdoc", "fix", "package", "publish", "miri", "llvm-cov",
     ];
-    let lists = verb == Some("install") && has(args, &["--list"]);
-    if verb.is_some_and(|verb| HEAVY.contains(&verb)) && !lists { Class::heavy("cargo") } else { Class::Light }
+    let (verb, next) = cargo_words(args);
+    let only_tells = match verb {
+        Some("install" | "package") => has(args, &["--list", "-l"]),
+        Some("llvm-cov") => matches!(next, Some("show-env" | "clean")),
+        _ => false,
+    };
+    if verb.is_some_and(|verb| HEAVY.contains(&verb)) && !only_tells { Class::heavy("cargo") } else { Class::LIGHT }
 }
 
 fn claude(args: &[&str]) -> Class {
@@ -262,12 +311,23 @@ fn claude(args: &[&str]) -> Class {
         "plugins",
         "setup-token",
         "agents",
+        "stop",
+        "kill",
+        "rm",
+        "logs",
+        "auto-mode",
+        "purge",
+        "accept-program",
+        "import",
+        "gateway",
+        "ultrareview",
+        "daemon",
         "--version",
         "-v",
         "--help",
         "-h",
     ];
-    if args.first().is_some_and(|arg| ASKS.contains(arg)) { Class::Light } else { Class::Agent }
+    if args.first().is_some_and(|arg| ASKS.contains(arg)) { Class::LIGHT } else { Class::Agent }
 }
 
 fn codex(args: &[&str]) -> Class {
@@ -289,7 +349,7 @@ fn codex(args: &[&str]) -> Class {
         "--help",
         "-h",
     ];
-    if args.first().is_some_and(|arg| ASKS.contains(arg)) { Class::Light } else { Class::Agent }
+    if args.first().is_some_and(|arg| ASKS.contains(arg)) { Class::LIGHT } else { Class::Agent }
 }
 
 /// The programs worth putting a shim in front of.
@@ -340,13 +400,10 @@ pub fn process(exe: &str, line: &[&str]) -> Option<Sighting> {
             let project = option(args, "-projectPath").map(str::to_owned);
             Some(Sighting { kind, project, window: !has(args, &["-batchmode"]) })
         }
-        "Blender" | "blender" => {
-            let window = !has(args, &["-b", "--background"]);
-            Some(Sighting { kind: "blender".to_owned(), project: None, window })
-        }
-        "xcodebuild" if xcodebuild(args) != Class::Light => found("xcode"),
-        "dotnet" if dotnet(args) != Class::Light => found("dotnet"),
-        "cargo" if cargo(args) != Class::Light => found("cargo"),
+        "Blender" | "blender" => Some(Sighting { kind: "blender".to_owned(), project: None, window: has_window(args) }),
+        "xcodebuild" if xcodebuild(args) != Class::LIGHT => found("xcode"),
+        "dotnet" if dotnet(args) != Class::LIGHT => found("dotnet"),
+        "cargo" if cargo(args) != Class::LIGHT => found("cargo"),
         // One file with a name for each tool.
         "swift-package" if matches!(file_name(called), "swift-build" | "swift-test" | "swift-run") => found("swift"),
         // The npm package gives it this name on every system.
@@ -381,6 +438,23 @@ mod tests {
     }
 
     #[test]
+    fn what_a_project_runs_is_told_from_its_builds_and_tests() {
+        let theirs =
+            ["cargo run", "cargo +nightly --color always r --release", "dotnet run", "dotnet watch", "swift run x"];
+        let ours = ["cargo test run", "cargo build", "dotnet test", "swift build", "unity run", "make run"];
+        let is_theirs = |line: &str| {
+            let words: Vec<&str> = line.split(' ').collect();
+            runs_their_program(words[0], &words[1..])
+        };
+        for line in theirs {
+            assert!(is_theirs(line), "{line}");
+        }
+        for line in ours {
+            assert!(!is_theirs(line), "{line}");
+        }
+    }
+
+    #[test]
     fn heavy_commands_are_recognised() {
         for (line, expected) in [
             ("unity test . --mode PlayMode", "playmode"),
@@ -408,6 +482,12 @@ mod tests {
             ("cargo test -- --version", "cargo"),
             ("dotnet run -- -h", "dotnet"),
             ("swift run tool --help", "swift"),
+            // Here it is the version to install, or a word for the method that builds.
+            ("cargo install cargo-nextest --version 0.9.100", "cargo"),
+            ("cargo +nightly install --version 0.9.100 cargo-nextest --locked", "cargo"),
+            ("Unity -batchmode -quit -projectPath . -executeMethod Build.All --version 1.2.3", "unity"),
+            ("cargo package", "cargo"),
+            ("cargo llvm-cov --html", "cargo"),
         ] {
             assert_eq!(kind(line).as_deref(), Some(expected), "{line}");
         }
@@ -442,8 +522,30 @@ mod tests {
             "unity test . -h",
             "unity assets inspect art.unitypackage",
             "unity projects list",
+            "cargo install --help",
+            "cargo nextest --version",
+            "cargo package --list",
+            "cargo package -l",
+            "cargo llvm-cov show-env --sh",
+            "cargo llvm-cov clean --workspace",
+            "dotnet msbuild -version",
+            "dotnet msbuild /version",
+            "dotnet build --version",
+            "dotnet build -?",
+            "dotnet build /?",
+            "swift build --version",
+            "blender -b --version",
+            "blender hut.blend -- -b",
+            "claude stop 1a2b",
+            "claude kill 1a2b",
+            "claude rm 1a2b",
+            "claude logs 1a2b",
+            "claude auto-mode defaults",
+            "claude purge",
+            "claude accept-program",
+            "claude import",
         ] {
-            assert_eq!(judge(line), Class::Light, "{line}");
+            assert_eq!(judge(line), Class::LIGHT, "{line}");
         }
     }
 
@@ -477,7 +579,9 @@ mod tests {
 
     #[test]
     fn opening_an_agent_is_seen() {
-        for line in ["claude", "claude -p hello", "codex", "codex app-server", "/opt/bin/codex exec fix"] {
+        for line in
+            ["claude", "claude -p hello", "claude attach 1a2b", "codex", "codex app-server", "/opt/bin/codex exec fix"]
+        {
             assert_eq!(judge(line), Class::Agent, "{line}");
         }
     }
@@ -505,9 +609,22 @@ mod tests {
         assert_eq!(command(&kinds, "./phone", &["--build"]), heavy);
         assert_eq!(command(&kinds, "/games/one/phone", &[]), heavy);
         assert_eq!(command(&kinds, "python3", &["/games/one/tools/bake.py", "hut"]), heavy);
-        assert_eq!(command(&kinds, "python3", &["tools/other.py"]), Class::Light);
-        assert_eq!(command(&kinds, "python3", &[]), Class::Light);
-        assert_eq!(command(&kinds, "./headphone", &[]), Class::Light);
+        assert_eq!(command(&kinds, "python3", &["tools/other.py"]), Class::LIGHT);
+        assert_eq!(command(&kinds, "python3", &[]), Class::LIGHT);
+        assert_eq!(command(&kinds, "./headphone", &[]), Class::LIGHT);
+    }
+
+    #[test]
+    fn the_settings_say_which_kinds_are_light() {
+        let mut kinds = Kinds::default();
+        let light = KindSettings { heavy: Some(false), ..Default::default() };
+        kinds.apply("dotnet", &light);
+        kinds.apply("bake", &KindSettings { commands: Some(vec!["tools/bake".to_owned()]), ..light });
+        let of = |kind: &str| Class::Light { kind: Some(kind.to_owned()) };
+        assert_eq!(command(&kinds, "dotnet", &["test"]), of("dotnet"));
+        assert_eq!(command(&kinds, "tools/bake", &["hut"]), of("bake"));
+        assert_eq!(command(&kinds, "dotnet", &["--info"]), Class::LIGHT);
+        assert_eq!(command(&kinds, "cargo", &["test"]), Class::heavy("cargo"));
     }
 
     #[test]

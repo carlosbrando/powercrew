@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use powercrew_core::governor::{Action, Block, Governor, Limits, Mode, Request};
 use powercrew_core::kinds::{AGENT, Kinds, claim};
 use powercrew_core::pressure::Reading;
+use powercrew_core::units::{GB, Size};
 use serde::Serialize;
 
 use super::{Check, Exam, Group};
@@ -23,14 +24,15 @@ const MANY: u32 = 50;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Load {
     ram: u64,
-    /// The memory of the owner's programs, of the agents and of the system.
+    /// The memory of the system, of the owner's programs and of the agents that were not opened through us.
     background: u64,
     /// The part of it that the owner's own Unity and Blender windows use.
     windows: u64,
     /// How many of those are Unity.
     editors: usize,
     has_blender: bool,
-    agents: usize,
+    /// What each agent adds to that. Those in the background add nothing.
+    agents: Vec<u64>,
 }
 
 /// How much of a kind of work fits.
@@ -45,8 +47,8 @@ pub enum Fit {
     Missing { bytes: u64 },
     /// None, because the programs that are open hold all there are of something other than memory.
     Taken,
-    /// It is larger than this computer.
-    Never,
+    /// It is larger than the most that this computer can give to one job.
+    Never { most: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -75,13 +77,13 @@ impl Load {
     /// Unattended work is left out: it ends by itself, and the next one takes its place.
     fn read(exam: &Exam) -> Option<Load> {
         let seen: Vec<(&str, u64, bool)>;
-        let mut agents = 0;
+        let mut agents = Vec::new();
         let (ram, total) = match exam.picture() {
             Ok(picture) => {
                 seen = picture.outside.iter().map(|view| (view.kind.as_str(), view.used, view.window)).collect();
-                let ours = picture.jobs.iter().filter(|job| job.agent);
-                agents += ours.clone().count();
-                (picture.reading.ram, picture.background + ours.map(|job| job.used).sum::<u64>())
+                // The same as the service does, so that both say the same about what is free.
+                agents.extend(picture.jobs.iter().filter(|job| job.agent).map(|job| job.reserve.max(job.used)));
+                (picture.reading.ram, picture.background)
             }
             Err(_) => {
                 let machine = exam.machine();
@@ -93,7 +95,7 @@ impl Load {
             seen.iter().filter(|(kind, _, window)| !window && *kind != AGENT).map(|(_, used, _)| used).sum();
         let windows: Vec<_> = seen.iter().filter(|(kind, _, window)| *window && WINDOWS.contains(kind)).collect();
         let background = total.saturating_sub(unattended);
-        agents += seen.iter().filter(|(kind, ..)| *kind == AGENT).count();
+        agents.extend(seen.iter().filter(|(kind, ..)| *kind == AGENT).map(|_| 0));
         Some(Load {
             ram,
             background,
@@ -125,7 +127,8 @@ impl Fits {
             now: try_out(limits, kinds, &load, kind),
             windows_closed: has_windows.then(|| try_out(limits, kinds, &closed, kind)),
         });
-        Fits { ram: load.ram, background: load.background, slack: limits.slack, rows: rows.collect(), load }
+        let background = load.background + load.agents.iter().sum::<u64>();
+        Fits { ram: load.ram, background, slack: limits.slack, rows: rows.collect(), load }
     }
 
     fn row(&self, kind: &str) -> &Row {
@@ -142,7 +145,8 @@ impl Fits {
             };
             format!("{name} ({})", size(lang, row.memory))
         };
-        let titles = [String::new(), lang.pick("now", "agora").into(), self.closed_title(lang)];
+        let titles =
+            [String::new(), lang.pick("with what is open", "com o que está aberto").into(), self.closed_title(lang)];
         let mut lines = vec![titles];
         lines.extend(self.rows.iter().map(|row| {
             let closed = row.windows_closed.map(|fit| fit.short(lang, row.kind)).unwrap_or_default();
@@ -200,7 +204,7 @@ impl Fit {
             (Fit::Missing { bytes }, Lang::Pt) => format!("não, faltam {}", size(lang, bytes)),
             (Fit::Taken, _) if kind == AGENT => lang.pick("no, at your limit", "não, já no seu limite").into(),
             (Fit::Taken, _) => lang.pick("no, all seats taken", "não, vagas ocupadas").into(),
-            (Fit::Never, _) => lang.pick("never", "nunca").into(),
+            (Fit::Never { .. }, _) => lang.pick("never", "nunca").into(),
         }
     }
 }
@@ -212,19 +216,19 @@ fn try_out(limits: &Limits, kinds: &Kinds, load: &Load, name: &str) -> Fit {
     let reading =
         Reading { ram: load.ram, demand: load.background, level: 100, disk_free: u64::MAX, ..Reading::default() };
     governor.read(0, reading, &BTreeMap::new(), vec!["unity".to_owned(); load.editors]);
-    for _ in 0..load.agents {
-        // Their memory is in the background already.
-        governor.take_in(0, None, Request { kind: AGENT.to_owned(), agent: true, ..Request::default() }, true);
+    for &memory in &load.agents {
+        governor.take_in(0, None, Request { kind: AGENT.to_owned(), memory, agent: true, ..Request::default() }, true);
     }
     let kind = kinds.get(name);
     let mut count = 0;
     while count < MANY {
         // An agent is let in whenever the computer is not short of memory, so the room for its work is asked here.
         if kind.agent && governor.free() < kind.memory {
+            let wanted = governor.background() + governor.committed() + limits.slack + kind.memory;
             return if count > 0 {
                 Fit::Together { count }
             } else {
-                Fit::Missing { bytes: kind.memory - governor.free() }
+                Fit::Missing { bytes: wanted.saturating_sub(load.ram) }
             };
         }
         let project = format!("/{count}");
@@ -247,8 +251,8 @@ fn try_out(limits: &Limits, kinds: &Kinds, load: &Load, name: &str) -> Fit {
             None if governor.job(job).is_some_and(|job| job.alone) => return Fit::Alone,
             None => count += 1,
             Some(_) if count > 0 => return Fit::Together { count },
-            Some(Block::NeverFits { .. }) => return Fit::Never,
-            Some(Block::TooBig { needs, free }) => return Fit::Missing { bytes: needs.saturating_sub(free) },
+            Some(Block::NeverFits { most, .. }) => return Fit::Never { most },
+            Some(Block::TooBig { missing, .. }) => return Fit::Missing { bytes: missing },
             Some(_) => return Fit::Taken,
         }
     }
@@ -265,18 +269,25 @@ pub fn room(exam: &Exam) -> Option<Check> {
         return Some(Check::not_checked(GROUP, id, said));
     };
     let left = fits.ram.saturating_sub(fits.slack).saturating_sub(fits.background);
-    let [ram, background, slack, left] = [fits.ram, fits.background, fits.slack, left].map(|bytes| size(lang, bytes));
-    let said = match lang {
-        Lang::En => format!(
-            "Of {ram}, your programs, the agents and the system use {background}, and {slack} always stay free. \
-             {left} are left for heavy work."
-        ),
-        Lang::Pt => format!(
-            "De {ram}, os seus programas, os agentes e o sistema usam {background}, e {slack} ficam sempre de folga. \
-             Sobram {left} para trabalho pesado."
-        ),
+    let free = exam.picture().as_ref().map_or(left, |picture| picture.free);
+    let text = |bytes| size(lang, bytes);
+    let (ram, background, slack) = (text(fits.ram), text(fits.background), text(fits.slack));
+    let used = match lang {
+        Lang::En => format!("Of {ram}, {background} are for your programs, the agents and the system"),
+        Lang::Pt => format!("De {ram}, {background} são dos seus programas, dos agentes e do sistema"),
     };
-    Some(Check::ok(GROUP, id, said))
+    let rest = match (left, lang) {
+        (0, Lang::En) => format!("{slack} should stay free. Nothing is left for heavy work."),
+        (0, Lang::Pt) => format!("{slack} deviam ficar de folga. Não sobra nada para trabalho pesado."),
+        (_, Lang::En) => format!("{slack} always stay free. {} are left for heavy work.", text(left)),
+        (_, Lang::Pt) => format!("{slack} ficam sempre de folga. Sobram {} para trabalho pesado.", text(left)),
+    };
+    let now = match lang {
+        _ if text(free) == text(left) => String::new(),
+        Lang::En => format!(" With the work that is running, {} are free now.", text(free)),
+        Lang::Pt => format!(" Com o trabalho que está rodando, {} estão livres agora.", text(free)),
+    };
+    Some(Check::ok(GROUP, id, format!("{used}{}{rest}{now}", lang.pick(", and ", ", e "))))
 }
 
 /// What the table means for the day, in one sentence.
@@ -334,31 +345,35 @@ fn remedy(lang: Lang, fits: &Fits) -> Option<String> {
     };
     let windows = fits.windows(lang).unwrap_or_default();
     Some(match (row.now, lang) {
-        (Fit::Never, Lang::En) => format!(
-            "For {work}, this computer is too small by the forecast of {}. If you know that yours uses less, \
-             say how much: `powercrew run --memory 8GB -- ...`.",
-            size(lang, row.memory)
+        (Fit::Never { most }, Lang::En) => format!(
+            "The forecast for {work} is {}, and this computer can only give {} to one job. If yours uses less than \
+             that, say so: `powercrew run --memory {} -- ...`, with your command in the place of the dots.",
+            size(lang, row.memory),
+            size(lang, most),
+            Size(most / GB * GB)
         ),
-        (Fit::Never, Lang::Pt) => format!(
-            "Para {work}, este computador é pequeno pela previsão de {}. Se você sabe que o seu usa menos, \
-             diga quanto: `powercrew run --memory 8GB -- ...`.",
-            size(lang, row.memory)
+        (Fit::Never { most }, Lang::Pt) => format!(
+            "A previsão para {work} é de {}, e este computador só consegue dar {} a um trabalho. Se o seu usa menos do \
+             que isso, avise: `powercrew run --memory {} -- ...`, com o seu comando no lugar dos pontos.",
+            size(lang, row.memory),
+            size(lang, most),
+            Size(most / GB * GB)
         ),
         (_, Lang::En) if row.windows_closed.is_some_and(Fit::is_some) => {
-            format!("For {work} to fit, close {windows}.")
+            format!("For {work} to fit, save your work and close {windows}.")
         }
         (_, Lang::Pt) if row.windows_closed.is_some_and(Fit::is_some) => {
-            format!("Para caber {work}, feche {windows}.")
+            format!("Para caber {work}, salve o seu trabalho e feche {windows}.")
         }
         (Fit::Missing { bytes }, Lang::En) => {
             format!(
-                "For {work} to fit, close the browser, agents or other programs until {} are free.",
+                "For {work} to fit, close the browser, agents that are done or other programs until {} are free.",
                 size(lang, bytes)
             )
         }
         (Fit::Missing { bytes }, Lang::Pt) => {
             format!(
-                "Para caber {work}, feche o navegador, agentes ou outros programas até liberar {}.",
+                "Para caber {work}, feche o navegador, agentes que já acabaram ou outros programas até liberar {}.",
                 size(lang, bytes)
             )
         }
@@ -371,7 +386,6 @@ fn remedy(lang: Lang, fits: &Fits) -> Option<String> {
 mod tests {
     use super::*;
     use crate::settings::Settings;
-    use powercrew_core::units::GB;
 
     fn fits(ram: u64, background: u64, windows: u64, editors: usize) -> Fits {
         let settings = Settings::default();
@@ -381,7 +395,7 @@ mod tests {
             windows: windows * GB,
             editors,
             has_blender: false,
-            agents: 0,
+            agents: vec![],
         };
         Fits::new(&settings.limits(ram * GB, 1000 * GB), &settings.kinds(), load)
     }
@@ -432,11 +446,30 @@ mod tests {
         );
         assert_eq!(
             check.fix.unwrap(),
-            "Para caber um build de iPhone, feche o navegador, agentes ou outros programas até liberar 4,0 GB."
+            "Para caber um build de iPhone, feche o navegador, agentes que já acabaram ou outros programas até liberar 4,0 GB."
         );
         let tiny = self::fits(8, 3, 0, 0);
-        assert_eq!(tiny.row("unity").now, Fit::Never);
-        assert!(judge(Lang::En, &tiny).fix.unwrap().contains("--memory"));
+        assert_eq!(tiny.row("unity").now, Fit::Never { most: 6 * GB });
+        let fix = judge(Lang::Pt, &tiny).fix.unwrap();
+        assert!(fix.contains("só consegue dar 6,0 GB") && fix.contains("`powercrew run --memory 6GB -- ...`"), "{fix}");
+    }
+
+    #[test]
+    fn open_agents_take_what_was_set_aside_for_them() {
+        // 24 GB: 4.8 stay free, or 2.4 for one that runs alone.
+        let mut load = fits(24, 8, 0, 0).load;
+        load.agents = vec![GB; 5];
+        let settings = Settings::default();
+        let fits = Fits::new(&settings.limits(24 * GB, 1000 * GB), &settings.kinds(), load);
+        assert_eq!(fits.background, 13 * GB);
+        assert_eq!(fits.row("unity").now, Fit::Alone);
+        assert_eq!(fits.row(AGENT).now, Fit::Together { count: 6 });
+    }
+
+    #[test]
+    fn what_is_missing_has_no_limit() {
+        // 24 GB: 4.8 stay free, and the programs use 6 more than what is left.
+        assert_eq!(fits(24, 25, 0, 0).row(AGENT).now, Fit::Missing { bytes: 25 * GB + GB - (24 * GB - 24 * GB / 5) });
     }
 
     #[test]
@@ -445,8 +478,15 @@ mod tests {
         assert_eq!(fits.row("unity").now, Fit::Missing { bytes: 2 * GB + 2 * GB / 5 });
         assert_eq!(fits.row("unity").windows_closed, Some(Fit::Together { count: 1 }));
         let check = judge(Lang::En, &fits);
-        assert_eq!(check.fix.unwrap(), "For a Unity test to fit, close your Unity.");
+        assert_eq!(check.fix.unwrap(), "For a Unity test to fit, save your work and close your Unity.");
         assert_eq!(check.said, "With your Unity open, no Unity test fits; with it closed, one at a time does.");
+    }
+
+    #[test]
+    fn what_is_missing_can_be_more_than_the_work_needs() {
+        // 36 GB: 32.4 can be used by one that runs alone, and 34 are in use.
+        let fits = fits(36, 34, 0, 0);
+        assert_eq!(fits.row("unity").now.short(Lang::En, "unity"), "no, 9.6 GB are missing");
     }
 
     #[test]
@@ -463,6 +503,7 @@ mod tests {
         settings.limits.agents = Some(2);
         settings.limits.capacity.insert("unity".into(), 1);
         let with = |agents| {
+            let agents = vec![0; agents];
             let load = Load { ram: 64 * GB, background: 20 * GB, windows: 0, editors: 0, has_blender: false, agents };
             Fits::new(&settings.limits(64 * GB, 1000 * GB), &settings.kinds(), load)
         };

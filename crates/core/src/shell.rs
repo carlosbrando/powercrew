@@ -33,8 +33,6 @@ pub struct Simple {
     pub program: Option<String>,
     /// The arguments without their quotes. Those that the shell still has to expand stay as they were typed.
     pub args: Vec<String>,
-    /// The variables set for this command alone.
-    pub sets: Vec<String>,
     pub next: Next,
     /// How many parentheses are around it.
     pub depth: usize,
@@ -46,6 +44,8 @@ pub struct Line {
     pub commands: Vec<Simple>,
     /// The commands inside `$(...)` and backticks. Good to look at, not to change.
     pub inner: Vec<Simple>,
+    /// Whether an `&` sends something to the background, be it a command or a whole part of the line.
+    pub background: bool,
 }
 
 /// Splits a line into its simple commands.
@@ -53,9 +53,9 @@ pub fn read(line: &str) -> Result<Line, Unclear> {
     if line.contains(['\r', '\0']) {
         return Err(Unclear("a control character"));
     }
-    let mut reader = Reader { text: line, at: 0, inner: Vec::new() };
+    let mut reader = Reader { text: line, at: 0, inner: Vec::new(), background: false };
     let commands = reader.list(0, false)?;
-    Ok(Line { commands, inner: reader.inner })
+    Ok(Line { commands, inner: reader.inner, background: reader.background })
 }
 
 /// Puts the same text at each of these places, which come from `Simple::start`.
@@ -100,12 +100,12 @@ struct Word<'a> {
 }
 
 impl Word<'_> {
-    /// The name in `NAME=value`.
-    fn assignment(&self) -> Option<&str> {
-        let (name, _) = self.raw.split_once('=')?;
+    /// Whether it is like `NAME=value`.
+    fn is_assignment(&self) -> bool {
+        let Some((name, _)) = self.raw.split_once('=') else { return false };
         let name = name.strip_suffix('+').unwrap_or(name);
-        let starts_well = name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_');
-        (starts_well && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_')).then_some(name)
+        name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+            && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
     }
 
     /// Whether it is, or could turn out to be, something like `-i`.
@@ -118,6 +118,7 @@ struct Reader<'a> {
     text: &'a str,
     at: usize,
     inner: Vec<Simple>,
+    background: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -226,6 +227,7 @@ impl<'a> Reader<'a> {
         } else if self.eat("|&") || self.eat("|") {
             (Next::Pipe, true)
         } else if self.eat("&") {
+            self.background = true;
             (Next::Background, false)
         } else if self.eat(";") || self.eat("\n") {
             (Next::Then, false)
@@ -435,19 +437,18 @@ impl<'a> Reader<'a> {
         let line = read(inside)?;
         self.inner.extend(line.commands);
         self.inner.extend(line.inner);
+        self.background |= line.background;
         Ok(())
     }
 }
 
 /// Finds the program behind the words that may come before it.
 fn resolve(words: &[Word], depth: usize) -> Result<Simple, Unclear> {
-    let mut sets = Vec::new();
     let mut index = 0;
     // Whether the shell still reads the next word as its own, and not as an argument of `nohup` and the like.
     let mut ours = true;
     loop {
-        while ours && let Some(name) = words.get(index).and_then(Word::assignment) {
-            sets.push(name.to_owned());
+        while ours && words.get(index).is_some_and(Word::is_assignment) {
             index += 1;
         }
         let Some(word) = words.get(index) else { break };
@@ -465,10 +466,8 @@ fn resolve(words: &[Word], depth: usize) -> Result<Simple, Unclear> {
             }
             "env" => {
                 ours = false;
-                let set = words[after..].iter().map_while(|word| word.plain.as_ref().and(word.assignment()));
-                let before = sets.len();
-                sets.extend(set.map(str::to_owned));
-                program_after(words, after + sets.len() - before)
+                let sets = |word: &&Word| word.plain.is_some() && word.is_assignment();
+                program_after(words, after + words[after..].iter().take_while(sets).count())
             }
             "eval" | "alias" => return Err(Unclear("a command that changes other commands")),
             _ => None,
@@ -488,7 +487,6 @@ fn resolve(words: &[Word], depth: usize) -> Result<Simple, Unclear> {
         start: words.get(index).map_or(0, |word| word.start),
         program,
         args: arguments.iter().map(|word| word.plain.clone().unwrap_or_else(|| word.raw.to_owned())).collect(),
-        sets,
         next: Next::End,
         depth,
     })
@@ -605,7 +603,6 @@ mod tests {
         let [command] = line.commands.as_slice() else { panic!("{line:?}") };
         assert_eq!(command.program.as_deref(), Some("dotnet"));
         assert_eq!(command.args, ["test", "a b", "c \" d", "\"$x y\"", "*.cs", "$'q'"]);
-        assert_eq!(command.sets, ["A"]);
     }
 
     #[test]
@@ -623,6 +620,23 @@ mod tests {
         let shape: Vec<(Next, usize)> = line.commands.iter().map(|command| (command.next, command.depth)).collect();
         let expected = [(Next::And, 0), (Next::Then, 1), (Next::End, 1), (Next::Background, 0), (Next::End, 0)];
         assert_eq!(shape, expected);
+    }
+
+    #[test]
+    fn a_part_sent_to_the_background_is_seen_wherever_it_is() {
+        for (line, expected) in [
+            ("dotnet run & sleep 5", true),
+            ("(cd web && dotnet run) & sleep 5", true),
+            ("(cd web && dotnet run) > log 2>&1 &", true),
+            ("dotnet run 2>&1 | tee log &", true),
+            ("dotnet build && echo ok &", true),
+            ("echo `dotnet run & wait` $(dotnet run & wait)", true),
+            ("echo $(dotnet run & wait)", true),
+            ("dotnet build && dotnet test > log 2>&1 || echo '&' # &", false),
+            ("dotnet test &> log", false),
+        ] {
+            assert_eq!(read(line).unwrap().background, expected, "{line}");
+        }
     }
 
     #[test]

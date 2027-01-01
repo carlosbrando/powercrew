@@ -8,7 +8,7 @@ use std::io::{self, Write};
 
 use powercrew_core::governor::{Block, EndWhy, JobId, Mode};
 use powercrew_core::pressure::Color;
-use powercrew_core::units::show;
+use powercrew_core::units::{Unreadable, show};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::tilde;
@@ -74,6 +74,20 @@ pub fn size(lang: Lang, bytes: u64) -> String {
     lang.pick(text.clone(), text.replace('.', ","))
 }
 
+/// What to write instead of a text that is not a size or a duration.
+pub fn unreadable(lang: Lang, what: Unreadable) -> &'static str {
+    match what {
+        Unreadable::Size => lang.pick(
+            "this is not a size; write it like \"8GB\" or \"512MB\"",
+            "isto não é um tamanho; escreva como \"8GB\" ou \"512MB\"",
+        ),
+        Unreadable::Duration => lang.pick(
+            "this is not a duration; write it like \"90s\" or \"10m\"",
+            "isto não é um tempo; escreva como \"90s\" ou \"10m\"",
+        ),
+    }
+}
+
 /// `job 1` or `jobs 1, 2 and 3`.
 fn by_jobs(lang: Lang, jobs: &[JobId]) -> String {
     let and = lang.pick(" and ", " e ");
@@ -119,11 +133,11 @@ pub fn block(lang: Lang, block: &Block) -> String {
             lang.pick("the memory of the computer could not be read", "não deu para ler a memória do Mac").into()
         }
         Block::Memory { needs, free } => {
-            let (needs, free) = (size(lang, *needs), size(lang, *free));
+            let (more, needs) = (size(lang, needs.saturating_sub(*free)), size(lang, *needs));
             if pt {
-                format!("precisa de {needs} de memória e há {free} livres")
+                format!("precisa de {needs} de memória, {more} a mais do que há livre agora")
             } else {
-                format!("it needs {needs} of memory and {free} are free")
+                format!("it needs {needs} of memory, {more} more than is free now")
             }
         }
         Block::Alone { needs, .. } => {
@@ -158,9 +172,9 @@ pub fn block(lang: Lang, block: &Block) -> String {
                 format!("job {job} came first")
             }
         }
-        Block::TooBig { needs, free } => {
+        Block::TooBig { needs, missing } => {
             let help = lang.pick("close Unity, the browser or an agent", "feche o Unity, o navegador ou algum agente");
-            too_big(lang, *needs, *free, help)
+            too_big(lang, *needs, *missing, help)
         }
         Block::NeverFits { needs, most } => {
             let (needs, most) = (size(lang, *needs), size(lang, *most));
@@ -207,19 +221,19 @@ pub fn block(lang: Lang, block: &Block) -> String {
 /// The same for whoever ran the command, which may be an agent with a shell. It must not close what the owner has open.
 pub fn block_for_command(lang: Lang, why: &Block) -> String {
     match why {
-        Block::TooBig { needs, free } => {
+        Block::TooBig { needs, missing } => {
             let help = lang.pick(
                 "only the owner can make room, so ask them to close Unity, the browser or an agent, and close nothing yourself",
                 "só o dono pode liberar, então peça para fechar o Unity, o navegador ou algum agente, e não feche nada por conta própria",
             );
-            too_big(lang, *needs, *free, help)
+            too_big(lang, *needs, *missing, help)
         }
         other => block(lang, other),
     }
 }
 
-fn too_big(lang: Lang, needs: u64, free: u64, help: &str) -> String {
-    let (missing, needs) = (size(lang, needs.saturating_sub(free)), size(lang, needs));
+fn too_big(lang: Lang, needs: u64, missing: u64, help: &str) -> String {
+    let (needs, missing) = (size(lang, needs), size(lang, missing));
     lang.pick(
         format!("it needs {needs} and {missing} are missing, taken by the programs that are open; {help}"),
         format!("precisa de {needs} e faltam {missing}, ocupados pelos programas abertos; {help}"),
@@ -294,7 +308,7 @@ mod tests {
             Block::Resource { name: "gpu".into(), jobs: vec![1, 2, 3], outside: false },
             Block::Resource { name: "unity@project".into(), jobs: vec![], outside: true },
             Block::Behind { job: 7 },
-            Block::TooBig { needs: 8 << 30, free: 1 << 30 },
+            Block::TooBig { needs: 8 << 30, missing: 9 << 30 },
             Block::NeverFits { needs: 80 << 30, most: 14 << 30 },
             Block::Disk { needs: 8 << 30, free: 1 << 30, floor: 20 << 30 },
             Block::Agents { limit: 4 },
@@ -308,12 +322,19 @@ mod tests {
         }
         assert!(block(Lang::En, &blocks[6]).ends_with("in use by jobs 1, 2 and 3"));
         assert!(block(Lang::Pt, &blocks[6]).ends_with("em uso pelos trabalhos 1, 2 e 3"));
-        assert!(block(Lang::Pt, &blocks[9]).contains("faltam 7,0 GB"));
+        assert!(block(Lang::Pt, &blocks[9]).contains("faltam 9,0 GB"));
+    }
+
+    #[test]
+    fn a_job_that_is_short_of_a_little_is_not_explained_by_two_equal_numbers() {
+        let little = Block::Memory { needs: 8 << 30, free: (8 << 30) - (41 << 20) };
+        assert_eq!(block(Lang::En, &little), "it needs 8.0 GB of memory, 41 MB more than is free now");
+        assert_eq!(block(Lang::Pt, &little), "precisa de 8,0 GB de memória, 41 MB a mais do que há livre agora");
     }
 
     #[test]
     fn a_command_is_never_told_to_close_what_the_owner_has_open() {
-        let block = Block::TooBig { needs: 8 << 30, free: 1 << 30 };
+        let block = Block::TooBig { needs: 8 << 30, missing: 1 << 30 };
         assert!(super::block(Lang::En, &block).ends_with("; close Unity, the browser or an agent"));
         for (lang, ask) in [(Lang::En, "close nothing yourself"), (Lang::Pt, "não feche nada por conta própria")] {
             assert!(block_for_command(lang, &block).ends_with(ask));

@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 use powercrew_core::classify::{AGENTS, Sighting};
-use powercrew_core::governor::{Action, Block, EndWhy, Governor, JobId, Mode, Request, State};
+use powercrew_core::governor::{Action, Block, EndWhy, Governor, Job, JobId, Mode, Request, State};
 use powercrew_core::kinds::{self, Kinds, claim};
 use powercrew_core::pressure::Reading;
 use powercrew_core::proto::{
@@ -46,8 +46,19 @@ struct Tracked {
     work: String,
     /// The order to end it, repeated if the client was away when it was given.
     end: Option<(bool, EndWhy)>,
+    /// Its watcher died, and the service is ending what is left of it.
+    orphaned: bool,
+    /// It was running before it was known here, so its figures are not complete.
+    seen_in_part: bool,
     /// The name of a detached job.
     name: Option<String>,
+}
+
+/// Somebody who spoke while it was not known yet who else is running.
+struct Held {
+    conn: ConnId,
+    came: Millis,
+    message: ToService,
 }
 
 /// Whose Editor has a project open.
@@ -68,10 +79,13 @@ pub struct Engine {
     store: Store,
     events: mpsc::Sender<Event>,
     conns: HashMap<ConnId, Conn>,
+    held: Vec<Held>,
     jobs: HashMap<JobId, Tracked>,
+    /// Jobs of before a restart whose watcher did not present them yet.
+    awaited: Vec<Live>,
     watcher: Watcher,
     /// Commands that work inside an open Editor, and the project of that Editor.
-    users: HashMap<(i32, u64), String>,
+    users: HashMap<ProcId, String>,
     loose: Vec<(Loose, u64)>,
     born: Millis,
     /// Jobs of before a restart present themselves again. Until then, nothing new starts.
@@ -131,7 +145,9 @@ impl Engine {
             store,
             events,
             conns: HashMap::new(),
+            held: Vec::new(),
             jobs: HashMap::new(),
+            awaited: Vec::new(),
             watcher: Watcher::new(helpers::pretended_folder()),
             users: HashMap::new(),
             loose: Vec::new(),
@@ -157,45 +173,61 @@ impl Engine {
     }
 
     /// Jobs that were running when the service stopped. Those with a watcher come back by themselves. Agents and warm
-    /// Editors are taken in here, because they never speak. The others have nobody left to wait for them.
+    /// Editors are taken in here, because they never speak.
     fn meet_survivors(&mut self, now: Millis) -> Result<()> {
-        if helpers::somebody_runs_alone(&self.home.solo_lock()) {
+        let tree = Tree::read()?;
+        let mut more_to_come = helpers::somebody_runs_alone(&self.home.solo_lock()) || self.store.misses_jobs()?;
+        for live in self.store.live()? {
+            let watched = tree.is_alive(live.watcher.pid, live.watcher.start);
+            if live.root != live.watcher {
+                more_to_come |= watched;
+                self.awaited.push(live);
+            } else if watched {
+                self.take_back(now, live);
+            } else {
+                self.note(|store| store.remove_live(live.job));
+            }
+        }
+        if more_to_come {
             self.settled_at = now + COMES_BACK_WITHIN;
         }
-        let tree = Tree::read()?;
-        for Live { job, root, watcher } in self.store.take_live()? {
-            if root == watcher {
-                if tree.is_alive(root.pid, root.start) {
-                    self.take_back(now, job, root);
-                }
-            } else if tree.is_alive(watcher.pid, watcher.start) {
-                self.settled_at = now + COMES_BACK_WITHIN;
-            } else if tree.is_alive(root.pid, root.start) {
-                end_family(tree.family(root.pid).iter().map(|process| (process.pid, process.start)).collect());
+        for (user, editor) in self.store.editor_users()? {
+            let project = self.governor.job(editor).and_then(|editor| editor.request.project.clone());
+            match project.filter(|_| tree.is_alive(user.pid, user.start)) {
+                Some(project) => _ = self.users.insert(user, project),
+                None => self.note(|store| store.remove_editor_user(user)),
             }
         }
         Ok(())
     }
 
     /// An agent or a warm Editor from before the restart.
-    fn take_back(&mut self, now: Millis, job: JobId, root: ProcId) {
-        let Some(exe) = powercrew_host::executable(root.pid) else { return };
-        let Look::Known(sighting) = identify(root.pid, &exe.to_string_lossy()) else { return };
+    fn take_back(&mut self, now: Millis, live: Live) {
+        let Some(exe) = powercrew_host::executable(live.root.pid) else { return };
+        let Look::Known(sighting) = identify(live.root.pid, &exe.to_string_lossy()) else { return };
         let kind = self.kinds.get(&sighting.kind);
-        let (agent, lingers) = (kind.agent, kind.lingers);
-        if !agent && !lingers {
+        let agent = kind.agent;
+        if !agent && !kind.lingers {
             return;
         }
         let name = exe.file_stem().unwrap_or_default().to_string_lossy();
         let label = if AGENTS.contains(&name.as_ref()) { name.into_owned() } else { sighting.kind.clone() };
         let enter = Enter { label, kind: sighting.kind, project: sighting.project, agent, ..Enter::default() };
-        let (request, work) = self.request(enter, None);
-        let job = self.governor.take_in(now, Some(job), request, false);
-        if lingers {
+        let (request, work) = self.request(enter, live.parent);
+        let job = self.governor.take_in(now, Some(live.job), request, false);
+        if !agent {
             self.governor.linger(now, job);
         }
-        self.jobs.insert(job, Tracked { watcher: agent.then_some(root), ..tracked(None, Some(root), work) });
-        self.note(|store| store.set_live(&Live { job, root, watcher: root }));
+        self.jobs.insert(job, Tracked { watcher: agent.then_some(live.root), ..tracked(None, Some(live.root), work) });
+    }
+
+    /// Writes a job down for the next start of the service.
+    fn write_down(&self, job: JobId) {
+        let known = self.jobs.get(&job).zip(self.governor.job(job));
+        let Some((tracked, parent)) = known.map(|(tracked, job)| (tracked, job.request.parent)) else { return };
+        let Some(root) = tracked.root else { return };
+        let watcher = tracked.watcher.unwrap_or(root);
+        self.note(|store| store.set_live(&Live { job, root, watcher, parent }));
     }
 
     // ---- What clients say ----
@@ -252,23 +284,24 @@ impl Engine {
         let job = client.job;
         match message {
             ToService::Hello { .. } => {}
-            ToService::Enter(_) | ToService::Back { .. } if job.is_some() => {
-                self.tell(conn, ToClient::Failed { message: "this connection already has a job".into() });
+            // What it may use, and whose number it gets, depends on those who are still to come back.
+            ToService::Enter(_) | ToService::Back { job: None, .. } if !self.is_settled() => {
+                self.held.push(Held { conn, came: now, message });
             }
-            ToService::Enter(enter) => self.enter(now, conn, enter),
-            ToService::Back { job, enter, root, frozen, ran } => {
-                self.welcome_back(now, conn, job, enter, root, frozen, ran)
-            }
+            ToService::Enter(_) | ToService::Back { .. } => self.present(now, conn, message),
             ToService::Started { root } => {
                 let watcher = self.peer(conn);
                 if let Some((job, tracked)) = job.and_then(|job| Some((job, self.jobs.get_mut(&job)?))) {
                     tracked.root = Some(root);
                     tracked.members.insert(root.pid, root.start);
                     tracked.watcher = watcher;
-                    if let Some(watcher) = watcher {
-                        self.note(|store| store.set_live(&Live { job, root, watcher }));
+                    if watcher.is_some() {
+                        self.write_down(job);
                     }
-                    self.absorb(job, root);
+                    // What an agent starts is not part of it.
+                    if self.governor.job(job).is_some_and(|job| !job.request.agent) {
+                        self.absorb(root);
+                    }
                 }
             }
             ToService::Exited { code, signal } => {
@@ -324,6 +357,36 @@ impl Engine {
         self.decide(now);
     }
 
+    /// A command asks for a turn, or says that it is running since before the service was there.
+    fn present(&mut self, now: Millis, conn: ConnId, message: ToService) {
+        // Whoever gave up in the meantime is not there any more.
+        let Some(client) = self.conns.get(&conn) else { return };
+        match message {
+            _ if client.job.is_some() => {
+                self.tell(conn, ToClient::Failed { message: "this connection already has a job".into() });
+            }
+            ToService::Enter(enter) => self.enter(now, conn, enter),
+            ToService::Back { job, enter, root, frozen, ran } => {
+                self.welcome_back(now, conn, job, enter, root, frozen, ran);
+            }
+            _ => {}
+        }
+    }
+
+    /// Those who are running come first, each after the one it runs inside of. The others keep their order.
+    fn let_in_the_held(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        let tree = Tree::read().ok();
+        let depth = |conn: ConnId| Some(tree.as_ref()?.ancestors(self.conns.get(&conn)?.pid?).count());
+        held.sort_by_key(|held| {
+            let is_running = matches!(held.message, ToService::Back { .. });
+            (!is_running, depth(held.conn).filter(|_| is_running))
+        });
+        for Held { conn, came, message } in held {
+            self.present(came, conn, message);
+        }
+    }
+
     fn peer(&self, conn: ConnId) -> Option<ProcId> {
         let pid = self.conns.get(&conn)?.pid?;
         powercrew_host::process(pid).map(|process| ProcId { pid, start: process.start })
@@ -367,7 +430,7 @@ impl Engine {
     }
 
     fn thaw_everyone(&mut self, now: Millis) {
-        let frozen = |job: &&powercrew_core::governor::Job| matches!(job.state, State::Frozen { .. });
+        let frozen = |job: &&Job| matches!(job.state, State::Frozen { .. });
         let frozen: Vec<JobId> = self.governor.jobs().filter(frozen).map(|job| job.id).collect();
         for job in frozen {
             self.governor.did(now, job, false);
@@ -383,9 +446,11 @@ impl Engine {
     /// The Editor of this project is in use for as long as the client runs.
     fn uses(&mut self, now: Millis, conn: ConnId, project: String) {
         self.governor.touch(now, &project);
-        if let Some(user) = self.peer(conn) {
-            self.users.insert((user.pid, user.start), project);
+        let Some(user) = self.peer(conn) else { return };
+        if let Some(editor) = self.warm_editor(&project) {
+            self.note(|store| store.add_editor_user(user, editor));
         }
+        self.users.insert(user, project);
     }
 
     fn enter(&mut self, now: Millis, conn: ConnId, enter: Enter) {
@@ -403,18 +468,15 @@ impl Engine {
         }
     }
 
-    /// The job that a client runs inside of. Where its process stands counts more than what it says, because a variable
-    /// is inherited by things that outlive the job.
+    /// The job that a client runs inside of: the one above its process, or the one it names, which may present itself
+    /// later. Whoever is further inside has the larger number.
     fn parent_of(&self, conn: ConnId, said: Option<JobId>) -> Option<JobId> {
-        let is_live = |job: &JobId| {
-            self.governor.job(*job).is_some_and(|job| !matches!(job.state, State::Waiting | State::Held { .. }))
-        };
         let above = self.conns.get(&conn).and_then(|conn| conn.pid).and_then(|pid| {
             let tree = Tree::read().ok()?;
-            let owners = owners(&tree, &self.anchors());
-            owners.get(&pid).copied()
+            owners(&tree, &self.anchors()).get(&pid).copied()
         });
-        above.filter(is_live).or(said.filter(is_live))
+        // Zero is a job that began without the service.
+        above.max(said.filter(|job| *job != 0))
     }
 
     fn request(&self, enter: Enter, parent: Option<JobId>) -> (Request, String) {
@@ -448,6 +510,7 @@ impl Engine {
             memory,
             disk: enter.disk.unwrap_or(kind.disk),
             agent: enter.agent,
+            detached: enter.name.is_some(),
             repeatable: enter.repeatable.unwrap_or(kind.repeatable),
             waited: enter.waited,
             attempt: enter.attempt,
@@ -456,15 +519,18 @@ impl Engine {
         (request, work)
     }
 
+    fn warm_editor(&self, project: &str) -> Option<JobId> {
+        let is_its_editor =
+            |job: &&Job| matches!(job.state, State::Resident { .. }) && job.request.project.as_deref() == Some(project);
+        self.governor.jobs().find(is_its_editor).map(|job| job.id)
+    }
+
     fn open_editor(&self, project: &str) -> Option<OpenEditor> {
-        let is_ours = |job: &powercrew_core::governor::Job| {
-            matches!(job.state, State::Resident { .. }) && job.request.project.as_deref() == Some(project)
-        };
         let is_theirs = |sighting: &Sighting| {
             self.kinds.get(&sighting.kind).lingers
                 && sighting.project.as_deref().map(canonical).as_deref() == Some(project)
         };
-        if self.governor.jobs().any(is_ours) {
+        if self.warm_editor(project).is_some() {
             Some(OpenEditor::Ours)
         } else if self.loose.iter().any(|(loose, _)| is_theirs(&loose.sighting)) {
             Some(OpenEditor::TheOwners)
@@ -485,17 +551,22 @@ impl Engine {
         ran: Millis,
     ) {
         let same = known.filter(|job| self.jobs.get(job).is_some_and(|tracked| tracked.root == Some(root)));
+        self.awaited.retain(|live| live.root != root);
+        self.absorb(root);
+        let joins = enter.joins;
         let job = same.unwrap_or_else(|| {
-            // The script it runs inside of may present itself later.
-            let parent = self.parent_of(conn, enter.parent).or(enter.parent);
+            let parent = self.parent_of(conn, enter.parent);
             let name = enter.name.clone();
             let (request, work) = self.request(enter, parent);
             let job = self.governor.take_in(now.saturating_sub(ran), known, request, false);
-            self.jobs.insert(job, Tracked { name, ..tracked(None, Some(root), work) });
+            self.jobs.insert(job, Tracked { name, seen_in_part: true, ..tracked(None, Some(root), work) });
             job
         });
-        self.absorb(job, root);
         self.note(|store| store.set_last_job(job));
+        let project = self.governor.job(job).and_then(|job| job.request.project.clone());
+        if let (true, Some(project)) = (joins, project) {
+            self.uses(now, conn, project);
+        }
         let watcher = self.peer(conn);
         let Some(tracked) = self.jobs.get_mut(&job) else { return };
         tracked.conn = Some(conn);
@@ -504,8 +575,8 @@ impl Engine {
         if let Some(client) = self.conns.get_mut(&conn) {
             client.job = Some(job);
         }
-        if let Some(watcher) = watcher {
-            self.note(|store| store.set_live(&Live { job, root, watcher }));
+        if watcher.is_some() {
+            self.write_down(job);
         }
         self.tell(conn, ToClient::Go { job });
         // Orders given while it was away.
@@ -524,27 +595,20 @@ impl Engine {
         }
     }
 
-    /// A look at the processes can come between the start of a command and the message about it. What was taken for work
-    /// that did not ask is then this job.
-    fn absorb(&mut self, job: JobId, root: ProcId) {
-        if self.governor.job(job).is_none_or(|job| job.request.agent) {
-            return;
-        }
-        let adopted: Vec<(JobId, i32)> = self
-            .governor
-            .jobs()
-            .filter(|other| other.adopted)
-            .filter_map(|other| Some((other.id, self.jobs.get(&other.id)?.root?.pid)))
-            .collect();
-        if adopted.is_empty() {
-            return;
-        }
+    /// A look at the processes can come before the message of who runs them. What was taken for work that did not ask, or
+    /// for an Editor of the owner, is then part of this command.
+    fn absorb(&mut self, root: ProcId) {
         let Ok(tree) = Tree::read() else { return };
-        for (other, pid) in adopted {
-            if pid == root.pid || tree.ancestors(pid).any(|above| above.pid == root.pid) {
-                self.governor.finish(other);
-                self.forget(other);
-            }
+        let own = owners(&tree, &[Anchor { job: 0, root, members: HashMap::new() }]);
+        self.loose.retain(|(loose, _)| !own.contains_key(&loose.process.pid));
+        let is_own = |job: &JobId| {
+            self.jobs.get(job).and_then(|tracked| tracked.root).is_some_and(|root| own.contains_key(&root.pid))
+        };
+        let adopted = self.governor.jobs().filter(|job| job.adopted).map(|job| job.id);
+        let adopted: Vec<JobId> = adopted.filter(is_own).collect();
+        for job in adopted {
+            self.governor.finish(job);
+            self.forget(job);
         }
     }
 
@@ -586,13 +650,18 @@ impl Engine {
                 ToClient::Done
             }
             None => ToClient::Failed {
-                message: self
-                    .lang
-                    .pick(
+                message: if self.governor.job(job).is_some_and(|job| job.request.agent) {
+                    self.lang.pick(
+                        "it is an agent that somebody is using: close it where it is open",
+                        "é um agente que alguém está usando: feche onde ele está aberto",
+                    )
+                } else {
+                    self.lang.pick(
                         "there is no such job, or it was not started by powercrew",
                         "esse trabalho não existe, ou não foi o powercrew que abriu",
                     )
-                    .into(),
+                }
+                .into(),
             },
         }
     }
@@ -609,6 +678,8 @@ impl Engine {
         let settles = !self.is_settled() && now >= self.settled_at;
         if settles {
             self.governor.forget_background();
+            self.let_in_the_held();
+            self.note(Store::knows_all_jobs);
         }
         if busy || settles || self.scanned.is_none_or(|at| now.saturating_sub(at) >= SCAN_WHEN_IDLE) {
             self.scanned = Some(now);
@@ -662,7 +733,11 @@ impl Engine {
             tracked.members.retain(|pid, _| owners_now.get(pid) == Some(job));
         }
 
-        self.users.retain(|(pid, start), _| tree.is_alive(*pid, *start));
+        let has_left = |user: &ProcId| !tree.is_alive(user.pid, user.start);
+        let gone: Vec<(ProcId, String)> = self.users.extract_if(|user, _| has_left(user)).collect();
+        for (user, _) in gone {
+            self.note(|store| store.remove_editor_user(user));
+        }
         for project in self.users.values() {
             self.governor.touch(now, project);
         }
@@ -681,15 +756,27 @@ impl Engine {
         self.loose = others
             .into_iter()
             .map(|loose| {
-                let used = if loose.sighting.kind == kinds::AGENT {
-                    powercrew_host::footprint(loose.process.pid).unwrap_or(0)
-                } else {
-                    tree.family(loose.process.pid).iter().filter_map(|p| powercrew_host::footprint(p.pid)).sum()
-                };
-                (loose, used)
+                // What runs in a job is counted there.
+                let family = tree.family(loose.process.pid).into_iter().map(|process| process.pid);
+                let own = family.filter(|pid| !owners_now.contains_key(pid));
+                (loose, own.filter_map(powercrew_host::footprint).sum())
             })
             .collect();
+        self.look_for_the_awaited(tree);
         self.follow(now, tree);
+    }
+
+    /// A job of before a restart whose watcher died in the meantime will never be presented.
+    fn look_for_the_awaited(&mut self, tree: &Tree) {
+        let is_lost = |live: &mut Live| !tree.is_alive(live.watcher.pid, live.watcher.start);
+        let lost: Vec<Live> = self.awaited.extract_if(.., is_lost).collect();
+        for Live { job, root, .. } in lost {
+            if tree.is_alive(root.pid, root.start) {
+                log(&format!("job {job} lost its watcher, so it is ended"));
+                end_family(tree.family(root.pid).iter().map(|process| (process.pid, process.start)).collect());
+            }
+            self.note(|store| store.remove_live(job));
+        }
     }
 
     /// Heavy work that an agent started on its own. It counts from now on, and it is never touched.
@@ -715,18 +802,20 @@ impl Engine {
             let tracked = &self.jobs[&id];
             let Some(root) = tracked.root else { continue };
             let watched = tracked.watcher.is_some_and(|watcher| tree.is_alive(watcher.pid, watcher.start));
-            let agent = self.governor.job(id).is_some_and(|job| job.request.agent);
+            // An agent in a terminal, which nobody looks after.
+            let is_its_own = tracked.watcher == Some(root);
             let alive = tree.is_alive(root.pid, root.start);
-            // An agent is its own watcher. A watcher that lives comes back by itself.
-            if agent && alive || !agent && watched {
+            // A watcher that lives comes back by itself.
+            if is_its_own && alive || !is_its_own && watched {
                 continue;
             }
-            let was_watched = tracked.watcher.is_some() && !agent;
+            let was_watched = tracked.watcher.is_some() && !is_its_own;
             let left: Vec<(i32, u64)> = tracked.members.iter().map(|(pid, start)| (*pid, *start)).collect();
             if was_watched && !left.is_empty() {
-                if tracked.end.is_none() {
+                // Its watcher may have died while it was ending the job, and then it did not get to the end.
+                if !tracked.orphaned {
                     log(&format!("job {id} lost its watcher, so it is ended"));
-                    self.jobs.get_mut(&id).expect("just seen").end = Some((false, EndWhy::Asked));
+                    self.jobs.get_mut(&id).expect("just seen").orphaned = true;
                     end_family(left);
                 }
             } else if !alive {
@@ -748,6 +837,7 @@ impl Engine {
         let outcome = match (self.jobs[&job].end, code) {
             (Some((_, EndWhy::Memory)), _) => Outcome::Memory,
             (Some(_), _) => Outcome::Ended,
+            (None, Some(0)) if self.jobs[&job].seen_in_part => Outcome::Seen,
             (None, Some(0)) => Outcome::Ok,
             (None, _) => Outcome::Failed,
         };
@@ -796,7 +886,7 @@ impl Engine {
         {
             client.job = None;
         }
-        self.note(|store| store.set_live(&Live { job, root: editor, watcher: editor }));
+        self.write_down(job);
         true
     }
 
@@ -922,9 +1012,9 @@ impl Engine {
     }
 
     /// Everything the family of a job is made of, for its watcher to signal.
-    fn family_members(&self, root: JobId) -> Vec<ProcId> {
-        let family = self.jobs.iter().filter(|(job, _)| self.governor.root(**job) == root);
-        family.flat_map(|(_, tracked)| tracked.members.iter().map(|(&pid, &start)| ProcId { pid, start })).collect()
+    fn family_members(&self, job: JobId) -> Vec<ProcId> {
+        let family = self.governor.family(job).filter_map(|job| self.jobs.get(&job));
+        family.flat_map(|tracked| tracked.members.iter().map(|(&pid, &start)| ProcId { pid, start })).collect()
     }
 
     fn carry_out(&mut self, now: Millis, action: Action) {
@@ -968,7 +1058,9 @@ impl Engine {
             Action::End { job, again, why } => {
                 let members = self.family_members(job);
                 log(&format!("job {job} is ended: {}", text::end(Lang::En, why)));
-                self.happened(Happened::Ended, &self.kind_of(job), "");
+                if why != EndWhy::Asked {
+                    self.happened(Happened::Ended, &self.kind_of(job), "");
+                }
                 let Some(tracked) = self.jobs.get_mut(&job) else { return };
                 tracked.end = Some((again, why));
                 if tracked.conn.is_some() {
@@ -1088,5 +1180,5 @@ impl Engine {
 
 fn tracked(conn: Option<ConnId>, root: Option<ProcId>, work: String) -> Tracked {
     let members = root.map(|root| (root.pid, root.start)).into_iter().collect();
-    Tracked { conn, watcher: None, root, members, work, end: None, name: None }
+    Tracked { conn, watcher: None, root, members, work, end: None, orphaned: false, seen_in_part: false, name: None }
 }

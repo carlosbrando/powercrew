@@ -55,6 +55,6 @@ program, made for that release:
 - `CRATE_LICENSES.txt`: the crates, with the full text of each licence, written by `cargo about`.
 - `RUST_LIBRARY_LICENSES.html`: the Rust standard library, as it comes with the compiler.
 
-SQLite, inside the Linux program, is in the public domain. On macOS Powercrew uses the one that comes with the system.
+SQLite, in C, is inside the program too. It is in the public domain and asks for no notice.
 
 To see the list for the version in front of you: `cargo about generate about.hbs`.

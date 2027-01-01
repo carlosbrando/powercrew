@@ -12,9 +12,20 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use powercrew_core::governor::{Block, Mode};
+use powercrew_core::pressure::Color;
 use powercrew_core::proto::{Doing, Enter, JobView, PROTOCOL, Picture, ToClient, ToService};
 use powercrew_core::units::GB;
 
+#[path = "end_to_end/connect.rs"]
+mod connect;
+#[path = "end_to_end/people.rs"]
+mod people;
+#[path = "end_to_end/run.rs"]
+mod run;
+#[path = "end_to_end/service.rs"]
+mod service;
+#[path = "end_to_end/ship.rs"]
+mod ship;
 #[path = "end_to_end/trouble.rs"]
 mod trouble;
 
@@ -37,7 +48,8 @@ impl World {
         let place = tempfile::Builder::new().prefix("pc").tempdir_in("/tmp").unwrap();
         let root = fs::canonicalize(place.path()).unwrap();
         fs::create_dir_all(root.join("h")).unwrap();
-        fs::create_dir_all(root.join("work")).unwrap();
+        // The folder of the project ends here, whatever another program puts in `/tmp` in the meantime.
+        fs::create_dir_all(root.join("work/.git")).unwrap();
         let settings = format!(
             "{settings}\n[limits]\ndisk_floor = \"1MB\"\nagents = 1\n[waits]\nservice = \"6s\"\n\
              [kinds.slow]\nmemory = \"2GB\"\nneeds = [\"bench\"]\nrepeatable = true\n"
@@ -75,6 +87,9 @@ impl World {
         }
         command.env("POWERCREW_HOME", self.root.join("h")).env("POWERCREW_LANG", "en");
         command.env("POWERCREW_PRETEND", self.root.join("memory"));
+        // The stand-ins are what these tests mean by `claude` or `dotnet`, also on a computer that has the real ones.
+        let path = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{path}", self.root.join("bin").display()));
         command
     }
 
@@ -95,10 +110,11 @@ impl World {
         self.command(&[&["run"], args].concat()).output().unwrap()
     }
 
-    /// Starts `run` with a shell script and does not wait for it.
+    /// Starts `run` with a shell script and does not wait for it. What it prints is thrown away: with somebody who reads
+    /// it at the other end, it could not be run again.
     fn job(&self, options: &[&str], script: &str) -> Job {
         let mut command = self.command(&[&["run"], options, &["--", "sh", "-c", script]].concat());
-        Job(Some(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()))
+        Job(Some(command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap()))
     }
 
     /// Work that came first, so that it is not the one to be paused.
@@ -236,8 +252,9 @@ fn is_alive(pid: i32) -> bool {
     powercrew_host::process(pid).is_some_and(|process| !process.zombie)
 }
 
+/// A shell that is stopped while it starts a program waits for it, and only the program shows that it is stopped.
 fn is_stopped(pid: i32) -> bool {
-    powercrew_host::process(pid).is_some_and(|process| process.stopped)
+    powercrew_host::Tree::read().unwrap().family(pid).iter().any(|process| process.stopped)
 }
 
 /// Counts slowly to `count` in a file, so that a pause can be seen.
@@ -310,7 +327,7 @@ fn observing_holds_nothing_and_writes_it_down() {
 fn work_inside_work_uses_the_same_turn() {
     let world = World::started("mode = \"full\"");
     let inner = format!("{POWERCREW} run --kind slow -- sh -c '{POWERCREW} run --kind slow -- echo deep'");
-    let out = world.job(&["--kind", "slow"], &inner).end();
+    let out = world.run(&["--kind", "slow", "--", "sh", "-c", &inner]);
     assert_eq!((code(&out), text(&out.stdout).as_str()), (0, "deep\n"), "{}", text(&out.stderr));
 }
 
@@ -554,11 +571,11 @@ fn a_signal_to_the_watcher_reaches_the_command() {
         world.until("all of it ends", |_| !is_alive(pid));
     }
     // A command may take its time and give its own code.
-    let job = world.job(&[], "trap 'echo bye; exit 9' TERM; echo > ready; while :; do sleep 0.05; done");
+    let job = world.job(&[], "trap 'echo bye > said; exit 9' TERM; echo > ready; while :; do sleep 0.05; done");
     world.until("it runs", |world| world.path("ready").exists());
     signal(job.id(), libc::SIGTERM);
-    let out = job.end();
-    assert_eq!((code(&out), text(&out.stdout).as_str()), (9, "bye\n"));
+    assert_eq!(code(&job.end()), 9);
+    assert_eq!(fs::read_to_string(world.path("said")).unwrap(), "bye\n");
 }
 
 #[test]

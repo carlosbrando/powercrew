@@ -13,7 +13,8 @@ use tokio::time::timeout;
 use crate::client::{Trouble, hello};
 use crate::paths::Home;
 
-const GREETING: Duration = Duration::from_secs(3);
+/// How long a service that works takes at most for its first word.
+pub const GREETING: Duration = Duration::from_secs(3);
 
 pub struct Link {
     lines: Lines<BufReader<OwnedReadHalf>>,

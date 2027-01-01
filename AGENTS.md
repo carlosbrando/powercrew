@@ -25,11 +25,13 @@ tests/install.sh
 shellcheck install.sh tests/*.sh .github/scripts/*.sh
 ```
 
-On Linux, also type-check the macOS code. It cannot be linked or run there:
+On Linux, also type-check the macOS code. It cannot be linked or run there, so `true` takes the place of the C compiler
+that SQLite would need:
 
 ```sh
 rustup target add aarch64-apple-darwin
-CARGO_TARGET_DIR=target/mac cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+CC_aarch64_apple_darwin=true AR_aarch64_apple_darwin=true CARGO_TARGET_DIR=target/mac \
+    cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
 ```
 
 `cargo test --workspace -- --ignored` installs a real LaunchAgent. Leave it to CI.
@@ -50,6 +52,8 @@ CARGO_TARGET_DIR=target/mac cargo clippy --workspace --all-targets --target aarc
 - Test real behaviour in temporary folders, with fake programs where a system tool is needed.
 - No test touches the real home, the real LaunchAgents folder, the network or the settings of the user. Functions take
   folders and programs as arguments. Each test works next to all the others.
+- The commands that change something refuse to run as root, unless `POWERCREW_PRETEND` is set. A test that starts one
+  sets it, because in a container the tests themselves often run as root.
 - Never fill the memory of the computer on purpose.
 
 ## This repository is public
@@ -64,3 +68,7 @@ The words come from the secret `FORBIDDEN_WORDS` of the repository, one per line
 To release, change `version` in the root `Cargo.toml` (three numbers, such as `0.2.0`), run `cargo check` so that
 `Cargo.lock` follows, and merge both into `main`. The workflow does the rest. The versions and checksums of the tools
 that CI downloads are in `.github/scripts/tools.sh`, and are updated by hand.
+
+The oldest macOS that Powercrew works on is the oldest one that GitHub has a runner for, because a promise that is not
+tested does not hold. It is in `install.sh` (`OLDEST_MACOS`), in both workflows and in the README files. Change all of
+them together. GitHub takes `macos-15` away in November 2027.

@@ -56,7 +56,14 @@ CREATE TABLE IF NOT EXISTS live (
     pid INTEGER NOT NULL,
     start INTEGER NOT NULL,
     watcher_pid INTEGER NOT NULL,
-    watcher_start INTEGER NOT NULL
+    watcher_start INTEGER NOT NULL,
+    parent INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS editor_user (
+    pid INTEGER NOT NULL,
+    start INTEGER NOT NULL,
+    job INTEGER NOT NULL,
+    PRIMARY KEY (pid, start)
 ) STRICT;
 ";
 
@@ -138,7 +145,9 @@ pub struct Minute {
 pub struct Live {
     pub job: JobId,
     pub root: ProcId,
+    /// The same as `root` when nobody speaks for it, which is so for agents and warm Editors.
     pub watcher: ProcId,
+    pub parent: Option<JobId>,
 }
 
 pub struct Store {
@@ -163,13 +172,29 @@ impl Store {
                 };
                 let _ = fs::rename(named(path, from), named(&aside, to));
             }
-            Store::try_open(path)
+            Store::try_open(path)?.without_the_past()
         })
     }
 
     /// For when the disk does not take it: learning is never worth not starting.
     pub fn in_memory() -> Result<Store> {
-        Store::try_open(Path::new(":memory:"))
+        Store::try_open(Path::new(":memory:"))?.without_the_past()
+    }
+
+    fn without_the_past(self) -> Result<Store> {
+        self.db.execute("INSERT INTO meta (name, value) VALUES ('misses_jobs', 'yes')", [])?;
+        Ok(self)
+    }
+
+    /// Whether jobs may be running that are not in here, because what was known about them is gone.
+    pub fn misses_jobs(&self) -> Result<bool> {
+        Ok(self.db.query_row("SELECT count(*) FROM meta WHERE name = 'misses_jobs'", [], |row| row.get(0))?)
+    }
+
+    /// Everybody who was running had time to present himself.
+    pub fn knows_all_jobs(&self) -> Result<()> {
+        self.db.execute("DELETE FROM meta WHERE name = 'misses_jobs'", [])?;
+        Ok(())
     }
 
     fn try_open(path: &Path) -> Result<Store> {
@@ -280,13 +305,19 @@ impl Store {
     }
 
     pub fn set_live(&self, live: &Live) -> Result<()> {
-        self.db.prepare_cached("INSERT OR REPLACE INTO live VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![
-            live.job as i64,
-            live.root.pid,
-            live.root.start as i64,
-            live.watcher.pid,
-            live.watcher.start as i64
-        ])?;
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO live (job, pid, start, watcher_pid, watcher_start, parent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                live.job as i64,
+                live.root.pid,
+                live.root.start as i64,
+                live.watcher.pid,
+                live.watcher.start as i64,
+                live.parent.map(|parent| parent as i64)
+            ])?;
         Ok(())
     }
 
@@ -295,15 +326,39 @@ impl Store {
         Ok(())
     }
 
-    /// Takes the jobs that were running when the service stopped.
-    pub fn take_live(&self) -> Result<Vec<Live>> {
-        let mut query = self.db.prepare("DELETE FROM live RETURNING job, pid, start, watcher_pid, watcher_start")?;
+    /// The jobs that were running when the service stopped. Each stays here until it is over, so that the next start
+    /// finds it too.
+    pub fn live(&self) -> Result<Vec<Live>> {
+        let mut query =
+            self.db.prepare("SELECT job, pid, start, watcher_pid, watcher_start, parent FROM live ORDER BY job")?;
         let rows = query.query_map([], |row| {
             Ok(Live {
                 job: row.get::<_, i64>(0)? as JobId,
                 root: ProcId { pid: row.get(1)?, start: row.get::<_, i64>(2)? as u64 },
                 watcher: ProcId { pid: row.get(3)?, start: row.get::<_, i64>(4)? as u64 },
+                parent: row.get::<_, Option<i64>>(5)?.map(|parent| parent as JobId),
             })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A process that works inside the warm Editor of a job.
+    pub fn add_editor_user(&self, user: ProcId, editor: JobId) -> Result<()> {
+        let query = "INSERT OR REPLACE INTO editor_user (pid, start, job) VALUES (?1, ?2, ?3)";
+        self.db.prepare_cached(query)?.execute(params![user.pid, user.start as i64, editor as i64])?;
+        Ok(())
+    }
+
+    pub fn remove_editor_user(&self, user: ProcId) -> Result<()> {
+        let query = "DELETE FROM editor_user WHERE pid = ?1 AND start = ?2";
+        self.db.prepare_cached(query)?.execute(params![user.pid, user.start as i64])?;
+        Ok(())
+    }
+
+    pub fn editor_users(&self) -> Result<Vec<(ProcId, JobId)>> {
+        let mut query = self.db.prepare("SELECT pid, start, job FROM editor_user")?;
+        let rows = query.query_map([], |row| {
+            Ok((ProcId { pid: row.get(0)?, start: row.get::<_, i64>(1)? as u64 }, row.get::<_, i64>(2)? as JobId))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -315,9 +370,13 @@ impl Store {
         Ok(last.and_then(|last| last.parse::<JobId>().ok()).map_or(1, |last| last + 1))
     }
 
+    /// A job that comes back can have an old number, and then the largest stays.
     pub fn set_last_job(&self, job: JobId) -> Result<()> {
         self.db
-            .prepare_cached("INSERT OR REPLACE INTO meta (name, value) VALUES ('job', ?1)")?
+            .prepare_cached(
+                "INSERT INTO meta (name, value) VALUES ('job', ?1) ON CONFLICT (name) DO UPDATE
+                 SET value = excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+            )?
             .execute([job.to_string()])?;
         Ok(())
     }
@@ -504,7 +563,7 @@ mod tests {
             bytes[(page as usize - 1) * 4096..][..4096].fill(0x5a);
             fs::write(&path, bytes).unwrap();
             let _ = fs::remove_file(path.with_extension("damaged"));
-            Store::open(&path).unwrap().take_live().unwrap();
+            Store::open(&path).unwrap().live().unwrap();
             assert!(path.with_extension("damaged").exists(), "{table}");
         }
     }
@@ -521,18 +580,44 @@ mod tests {
     fn numbers_and_running_jobs_survive_a_restart() {
         let place = tempfile::tempdir().unwrap();
         let path = place.path().join("db");
-        let live = Live { job: 41, root: ProcId { pid: 5, start: 6 }, watcher: ProcId { pid: 4, start: 5 } };
+        let live =
+            Live { job: 41, root: ProcId { pid: 5, start: 6 }, watcher: ProcId { pid: 4, start: 5 }, parent: Some(39) };
+        let alone = Live { job: 38, parent: None, ..live };
+        let user = ProcId { pid: 7, start: 8 };
         {
             let store = Store::open(&path).unwrap();
             assert_eq!(store.first_job().unwrap(), 1);
             store.set_last_job(41).unwrap();
+            store.set_last_job(9).unwrap();
             store.set_live(&live).unwrap();
             store.set_live(&Live { job: 40, ..live }).unwrap();
+            store.set_live(&alone).unwrap();
             store.remove_live(40).unwrap();
+            store.add_editor_user(user, 38).unwrap();
+        }
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.first_job().unwrap(), 42, "a number is never given out again");
+            assert_eq!(store.live().unwrap(), [alone, live]);
+            assert_eq!(store.editor_users().unwrap(), [(user, 38)]);
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.first_job().unwrap(), 42);
-        assert_eq!(store.take_live().unwrap(), [live]);
-        assert_eq!(store.take_live().unwrap(), []);
+        store.remove_editor_user(user).unwrap();
+        assert_eq!(store.editor_users().unwrap(), []);
+    }
+
+    #[test]
+    fn a_memory_that_lost_its_past_says_so_until_everybody_is_back() {
+        let (place, store) = store();
+        assert!(!store.misses_jobs().unwrap());
+        assert!(Store::in_memory().unwrap().misses_jobs().unwrap());
+        drop(store);
+        let path = place.path().join("db");
+        fs::write(&path, "this is not a database, and it is long enough to be noticed ".repeat(50)).unwrap();
+        for _ in 0..2 {
+            assert!(Store::open(&path).unwrap().misses_jobs().unwrap());
+        }
+        Store::open(&path).unwrap().knows_all_jobs().unwrap();
+        assert!(!Store::open(&path).unwrap().misses_jobs().unwrap());
     }
 }

@@ -74,6 +74,11 @@ pub fn is_hot() -> Option<bool> {
     None
 }
 
+/// The terminal is part of the kernel, which has no number.
+pub fn is_from_keyboard(sender: i32) -> bool {
+    sender == 0
+}
+
 pub fn on_power() -> Option<bool> {
     let supplies = fs::read_dir("/sys/class/power_supply").ok()?;
     let mains = supplies.filter_map(|entry| fs::read_to_string(entry.ok()?.path().join("online")).ok());

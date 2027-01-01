@@ -19,17 +19,21 @@ mod update;
 mod views;
 
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{env, fs};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use powercrew_core::classify::{AGENTS, SHIMS};
 use powercrew_core::governor::{JobId, Mode};
 use powercrew_core::kinds::Priority;
-use powercrew_core::{COMMAND, Millis, units};
+use powercrew_core::units::{self, Unreadable};
+use powercrew_core::{COMMAND, Millis};
 
-use crate::paths::Home;
+use crate::paths::{Home, user_home};
+use crate::service::PRETEND;
 use crate::settings::Settings;
 use crate::text::Lang;
 
@@ -61,9 +65,9 @@ enum Command {
         #[arg(long)]
         summary: bool,
         /// How many hours to sum up
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, requires = "summary")]
         hours: u32,
-        #[arg(long)]
+        #[arg(long, requires = "summary")]
         json: bool,
     },
     /// End a job started through powercrew
@@ -147,7 +151,7 @@ struct RunArgs {
 #[derive(clap::Args)]
 struct ConnectArgs {
     what: What,
-    /// A Claude Code settings folder, for `claude`. Can be repeated. Without it, `~/.claude`
+    /// A Claude Code settings folder, for `claude`. Can be repeated. Without it, the usual one
     #[arg(long = "folder")]
     folders: Vec<PathBuf>,
 }
@@ -159,7 +163,7 @@ pub enum What {
     Shell,
     /// `claude` and `codex`: refused at once when the computer is short of memory
     Agents,
-    /// The Claude Code hook that sends heavy commands through `powercrew run`
+    /// The Claude Code hook that lets heavy commands wait in the background. Turns on `shell` too
     Claude,
 }
 
@@ -183,27 +187,32 @@ enum ServiceCommand {
     Status,
 }
 
-fn size(text: &str) -> Result<u64, String> {
-    units::size(text).ok_or_else(|| "write it like 8GB or 512MB".to_owned())
+/// The language for what is wrong with the command line, which is read before the settings.
+fn language() -> Lang {
+    Home::find().map_or_else(|_| Lang::choose(None), |home| settings::language(&home))
 }
 
-fn duration(text: &str) -> Result<Millis, String> {
-    units::duration(text).ok_or_else(|| "write it like 90s or 10m".to_owned())
+fn size(text: &str) -> Result<u64, &'static str> {
+    units::size(text).ok_or_else(|| text::unreadable(language(), Unreadable::Size))
 }
 
-fn patience(text: &str) -> Result<Millis, String> {
+fn duration(text: &str) -> Result<Millis, &'static str> {
+    units::duration(text).ok_or_else(|| text::unreadable(language(), Unreadable::Duration))
+}
+
+fn patience(text: &str) -> Result<Millis, &'static str> {
     if text == "forever" { Ok(Millis::MAX) } else { duration(text) }
 }
 
 fn priority(text: &str) -> Result<Priority, String> {
     Priority::from_name(text).ok_or_else(|| {
         let names: Vec<&str> = Priority::ALL.into_iter().map(Priority::name).collect();
-        format!("use one of: {}", names.join(", "))
+        format!("{} {}", language().pick("use one of:", "use um destes:"), names.join(", "))
     })
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os();
+    let mut args = env::args_os();
     let name = args.next().unwrap_or_default();
     let name = Path::new(&name).file_name().and_then(|name| name.to_str()).unwrap_or(COMMAND);
     let result = if SHIMS.contains(&name) || AGENTS.contains(&name) {
@@ -228,6 +237,9 @@ fn command(command: Command) -> Result<i32> {
     }
     let settings = Settings::load_or_default(&home);
     let lang = Lang::choose(settings.language);
+    if is_for_the_owner(&command) {
+        refuse_somebody_else(lang)?;
+    }
     match command {
         Command::Run(args) => run::command(&home, &settings, lang, args),
         Command::Ps { json } => views::ps(&home, lang, json),
@@ -251,7 +263,10 @@ fn command(command: Command) -> Result<i32> {
             views::set_mode(&home, lang, mode)
         }
         Command::Off => views::set_mode(&home, lang, Mode::Off),
-        Command::Connect(args) => connect::connect(&home, lang, args.what, &args.folders),
+        Command::Connect(args) => {
+            let mode = client::look(&home).map_or(settings.mode, |picture| picture.mode);
+            connect::connect(&home, lang, mode, args.what, &args.folders)
+        }
         Command::Disconnect(args) => connect::disconnect(&home, lang, args.what, &args.folders),
         Command::Update { back: true, .. } => update::back(&home, lang),
         Command::Update { check, .. } => update::update(&home, lang, check),
@@ -262,5 +277,51 @@ fn command(command: Command) -> Result<i32> {
         Command::Service(ServiceCommand::Stop) => launchd::stop(&home, lang),
         Command::Service(ServiceCommand::Status) => launchd::status(&home, lang),
         Command::Hook { .. } => unreachable!("answered above"),
+    }
+}
+
+/// Whether it touches what the person keeps or the service of the person. The other commands work for anybody.
+fn is_for_the_owner(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Mode { .. }
+            | Command::Off
+            | Command::Connect(_)
+            | Command::Disconnect(_)
+            | Command::Update { .. }
+            | Command::Uninstall { .. }
+            | Command::Service(_)
+    )
+}
+
+/// Under `sudo` the files in the home of the person would become those of root, and the service would not be found.
+fn refuse_somebody_else(lang: Lang) -> Result<()> {
+    let user = powercrew_host::user();
+    let owner = user_home().and_then(|home| Ok(fs::metadata(home)?.uid())).unwrap_or(user);
+    // Tests pretend, and some of them run as root.
+    let is_root = user == 0 && env::var_os(PRETEND).is_none();
+    ensure!(
+        user == owner && !is_root,
+        lang.pick(
+            "Run this as yourself, without sudo. Powercrew needs no special powers.",
+            "Rode isto com o seu usuário, sem sudo. O Powercrew não precisa de poderes especiais.",
+        )
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_only_the_summary_has_is_not_dropped_without_a_word() {
+        let accepts = |args: &[&str]| Cli::try_parse_from([&[COMMAND, "watch"], args].concat()).is_ok();
+        for args in [&[][..], &["--summary"], &["--summary", "--json"], &["--summary", "--hours", "3", "--json"]] {
+            assert!(accepts(args), "{args:?}");
+        }
+        for args in [&["--json"][..], &["--hours", "3"], &["--json", "--hours", "3"]] {
+            assert!(!accepts(args), "{args:?}");
+        }
     }
 }

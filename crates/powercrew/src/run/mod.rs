@@ -5,6 +5,9 @@
 
 pub mod detached;
 mod link;
+mod signals;
+pub mod solo;
+mod streams;
 mod supervisor;
 
 use std::ffi::OsString;
@@ -26,7 +29,8 @@ use sha2::{Digest, Sha256};
 use crate::paths::Home;
 use crate::settings::Settings;
 use crate::text::{Lang, plain};
-use crate::{RunArgs, client, gate, shim};
+use crate::{RunArgs, client, gate, hook, shim};
+use streams::{Output, has_input};
 
 /// "Did not run; try again later", as in `sysexits.h`.
 pub const NOT_NOW: i32 = 75;
@@ -57,20 +61,25 @@ impl Ask {
     }
 }
 
-/// A command that is ready to ask for its turn.
+/// A command that is ready to start.
 struct Work {
     program: PathBuf,
     args: Vec<OsString>,
     enter: Enter,
+    /// Whether it asks for a turn at all.
+    asks: bool,
     /// How long to stay in line. `None` is for ever.
     wait: Option<Millis>,
     /// How long to wait for a service that is away.
     service_wait: Millis,
-    /// Nothing is held in this mode, with or without the service.
-    observing: bool,
+    /// Nothing holds it, with or without the service: an agent, or any work while observing.
+    never_waits: bool,
     quiet: bool,
     /// Somebody has to stay until the end to write the result down.
     recorded: bool,
+    output: Output,
+    /// The process that watches the job around this work.
+    parent: Option<i32>,
 }
 
 pub fn command(home: &Home, settings: &Settings, lang: Lang, args: RunArgs) -> Result<i32> {
@@ -106,7 +115,7 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
         .and_then(|name| shim::real_program(home, name))
         .unwrap_or_else(|| ask.program.clone().into());
     if settings.mode == Mode::Off {
-        return Ok(shim::hand_over(&program, &ask.args, ask.record.is_some()));
+        return run_directly(home, lang, program, ask);
     }
 
     let kinds = settings.kinds_in(&folder);
@@ -115,13 +124,18 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let class = classify::command(&kinds, &typed, &words);
     if class == Class::Agent && ask.kind.as_deref().is_none_or(|kind| kind == AGENT) {
         let name = Path::new(&typed).file_name().unwrap_or_default().to_string_lossy().into_owned();
-        return gate::open(home, lang, &name, &program, &ask.args, ask.record);
+        if ask.record.is_none() {
+            return gate::open(home, lang, &name, &program, &ask.args);
+        }
+        let enter = Enter { name: ask.record.clone(), ..gate::enter(&name) };
+        return supervisor::run(home, lang, &Work { asks: true, ..unheld(program, ask, enter) });
     }
     let (found, given_project, joins) = match class {
         Class::Heavy { kind, project, joins } => (Some(kind), project, joins),
+        Class::Light { kind } => (kind, None, false),
         Class::Uses { project } if ask.kind.is_none() => {
             tell_open_editor(home, &folder, project);
-            return Ok(shim::hand_over(&program, &ask.args, ask.record.is_some()));
+            return run_directly(home, lang, program, ask);
         }
         _ => (None, None, false),
     };
@@ -141,15 +155,19 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let given_project = given_project.or_else(|| unity_project().filter(|_| is_unity));
     let project = project_folder(&folder, given_project.as_deref());
     let light = !kind.heavy;
+    // Unless it has a kind of its own, whose settings say whether it can be repeated.
+    let is_theirs = Path::new(&typed).ends_with(&name) && classify::runs_their_program(&typed, &words);
+    let output = Output::look();
+    let parent = parent_job();
     let enter = Enter {
         label: label(&typed, &words),
         priority: ask.priority,
-        parent: parent_job().map(|(job, _)| job),
+        parent: parent.map(|(job, _)| job),
         memory: if light { Some(0) } else { ask.memory },
         starting_memory: Some(kind.memory),
         disk: Some(if light { 0 } else { kind.disk }),
         needs: Some(if light { Vec::new() } else { kind.needs.clone() }),
-        repeatable: Some(kind.repeatable && !has_input()),
+        repeatable: Some(kind.repeatable && !is_theirs && !has_input() && output.can_be_repeated()),
         ticket: Some(ticket(&name, &folder, &ask.program, &ask.args)),
         project: Some(project.to_string_lossy().into_owned()),
         kind: name,
@@ -160,29 +178,47 @@ pub fn start(home: &Home, settings: &Settings, lang: Lang, ask: Ask) -> Result<i
     let wait = match ask.wait {
         Some(Millis::MAX) => None,
         Some(wait) => Some(wait),
-        None => is_agent_shell().then(|| settings.waits.agent()),
+        None => (is_agent_shell() && !hook::is_patient(home)).then(|| settings.waits.agent()),
     };
     let work = Work {
         program,
         args: ask.args,
         enter,
+        asks: true,
         wait,
         service_wait: settings.waits.service(),
-        observing: settings.mode == Mode::Observe,
+        never_waits: settings.mode == Mode::Observe,
         quiet: ask.quiet,
         recorded: ask.record.is_some(),
+        output,
+        parent: parent.map(|(_, watcher)| watcher),
     };
     supervisor::run(home, lang, &work)
 }
 
-/// Whether the command reads a file or a pipe. It could not be run twice, because the input is only there once.
-fn has_input() -> bool {
-    // SAFETY: an all-zero `stat` is valid, and the call only fills it in.
-    let mode = unsafe {
-        let mut stat: libc::stat = std::mem::zeroed();
-        if libc::fstat(0, &mut stat) == 0 { stat.st_mode & libc::S_IFMT } else { 0 }
-    };
-    mode == libc::S_IFIFO || mode == libc::S_IFREG
+/// Runs a command that does not ask for a turn. Somebody stays with a detached one, to write its result down.
+fn run_directly(home: &Home, lang: Lang, program: PathBuf, ask: Ask) -> Result<i32> {
+    if ask.record.is_none() {
+        return Ok(shim::become_program(&program, &ask.args));
+    }
+    supervisor::run(home, lang, &unheld(program, ask, Enter::default()))
+}
+
+/// A detached command that is not held by anything.
+fn unheld(program: PathBuf, ask: Ask, enter: Enter) -> Work {
+    Work {
+        program,
+        args: ask.args,
+        enter,
+        asks: false,
+        wait: None,
+        service_wait: 0,
+        never_waits: true,
+        quiet: ask.quiet,
+        recorded: true,
+        output: Output::look(),
+        parent: None,
+    }
 }
 
 /// A command that works inside an Editor that is already open needs no turn, and while it runs that Editor is in use.

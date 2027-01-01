@@ -32,6 +32,10 @@ TOOL
 #!/bin/sh
 [ "$2" = sysctl.proc_translated ] && echo "$FAKE_TRANSLATED"
 TOOL
+    fake sw_vers <<'TOOL'
+#!/bin/sh
+[ "$1" = -productVersion ] && echo "$FAKE_MACOS"
+TOOL
     fake defaults <<'TOOL'
 #!/bin/sh
 echo "$FAKE_LOCALE"
@@ -93,6 +97,7 @@ begin() {
 install() {
     env -i PATH="$tools:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$temporary" LANG=en_US.UTF-8 \
         FAKE_SYSTEM=Darwin FAKE_MACHINE=arm64 FAKE_USER=501 FAKE_TRANSLATED=0 FAKE_LOCALE=en_US \
+        FAKE_MACOS=15.0 \
         FAKE_CALLS="$place/calls" FAKE_RELEASE="$release" \
         FAKE_LATEST=https://github.com/carlosbrando/powercrew/releases/download/v9.9.9/SHA256SUMS \
         POWERCREW_DOWNLOADS="$release" "$@" sh <"${script:-$installer}" >"$said" 2>&1
@@ -207,6 +212,14 @@ check says "FreeBSD amd64"
 check home_has
 check called ""
 
+test_that "a macOS that is too old gets a clear answer"
+check refuses FAKE_MACOS=14.8.3
+check says "Powercrew needs macOS 15 or newer, and this Mac has 14.8.3. Nothing was installed."
+check home_has
+check called ""
+check works FAKE_MACOS=26.7.3
+check uses_version 1.2.3
+
 test_that "a shell under Rosetta is still an Apple silicon Mac"
 rm "$release/powercrew-x86_64-unknown-linux-gnu.tar.gz"
 check works FAKE_MACHINE=x86_64 FAKE_TRANSLATED=1
@@ -248,6 +261,20 @@ check says "~/.powercrew/bin/powercrew doctor"
 ln -sf /nowhere "$home/.local/bin/powercrew"
 check works
 check test "$(readlink "$home/.local/bin/powercrew")" = /nowhere
+
+test_that "a ~/.local/bin that belongs to somebody else does not end the installation"
+mkdir -p "$home/.local/bin"
+# Root can write anywhere, so the refusal is made up.
+fake ln <<'TOOL'
+#!/bin/sh
+case $3 in */.local/bin/*) echo "ln: Permission denied" >&2 && exit 1 ;; esac
+exec /bin/ln "$@"
+TOOL
+check works
+check called "powercrew service install (en)"
+check says "~/.powercrew/bin/powercrew doctor"
+check says_nothing_of "Permission denied"
+rm "$tools/ln"
 
 test_that "it refuses to run as root"
 check refuses FAKE_USER=0

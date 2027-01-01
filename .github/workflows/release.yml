@@ -65,6 +65,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
+      # The same as OLDEST_MACOS in install.sh. Nothing else says so when a program needs a newer one.
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,10 +80,15 @@ jobs:
           said=$("target/$TARGET/release/powercrew" --version)
           echo "$said"
           [ "$said" = "powercrew $VERSION" ]
-      - name: It only needs what every Mac has
+      - name: It only needs what every supported Mac has
         if: runner.os == 'macOS'
         run: |
-          libraries=$(otool -L "target/$TARGET/release/powercrew" | tail -n +2)
+          program=target/$TARGET/release/powercrew
+          oldest=$(otool -l "$program" | awk '$1 == "minos" { print $2 }')
+          echo "It is built for macOS $oldest or newer."
+          [ "$oldest" = "$MACOSX_DEPLOYMENT_TARGET" ]
+          grep -qx "OLDEST_MACOS=${oldest%.0}" install.sh
+          libraries=$(otool -L "$program" | tail -n +2)
           echo "$libraries"
           ! grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)' <<<"$libraries"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,7 +129,7 @@ jobs:
     needs: [version, package]
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -174,10 +181,16 @@ jobs:
           subject-checksums: release/SHA256SUMS
       - name: Publish
         run: |
-          case $(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null || true) in
-            false) echo "v$VERSION is out already." && exit 0 ;;
-            true) gh release delete "v$VERSION" --yes ;;
-          esac
+          # A run that is repeated late must not put an old version in the place of a newer one.
+          latest=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          if [ "$(printf '%s\n' "v$VERSION" "$latest" | sort -V | tail -n 1)" = "$latest" ]; then
+            echo "$latest is out already."
+            exit 0
+          fi
+          # What a run that failed half way left behind.
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            gh release delete "v$VERSION" --yes
+          fi
           # A draft has no tag and nobody sees it. Both change with the last command, once every file is up.
           gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" --title "Powercrew $VERSION" \
             --generate-notes

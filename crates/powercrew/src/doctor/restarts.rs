@@ -1,5 +1,7 @@
 //! What stops the work when nobody is near the computer.
 
+use powercrew_core::governor::Mode;
+
 use super::outside::Answer;
 use super::{Check, Exam, Group};
 
@@ -19,18 +21,33 @@ pub fn awake(exam: &Exam) -> Option<Check> {
         };
         return Some(Check::attention(GROUP, id, said, fix));
     }
-    Some(if exam.picture().is_ok() {
-        let said = lang.pick(
-            "While it is plugged in, the service keeps the Mac awake.",
-            "Enquanto está na tomada, o serviço mantém o Mac acordado.",
-        );
-        Check::ok(GROUP, id, said)
-    } else {
-        let said = lang.pick(
-            "Without an answer from the service, it is not known whether something keeps the Mac awake.",
-            "Sem resposta do serviço, não dá para saber se algo mantém o Mac acordado.",
-        );
-        Check::not_checked(GROUP, id, said)
+    Some(match exam.mode() {
+        Some(Mode::Off) => {
+            let said = lang.pick(
+                "In the mode `off` nothing keeps the Mac awake: it may fall asleep during work.",
+                "No modo `off`, nada mantém o Mac acordado: ele pode dormir no meio do trabalho.",
+            );
+            let fix = lang.pick(
+                "Any other mode keeps it awake while it is plugged in: `powercrew mode observe`.",
+                "Qualquer outro modo mantém ele acordado na tomada: `powercrew mode observe`.",
+            );
+            Check::attention(GROUP, id, said, fix)
+        }
+        // What the service has may not be what we have, when there is a mistake in the file.
+        Some(_) if !exam.settings.broken => {
+            let said = lang.pick(
+                "While it is plugged in, the service keeps the Mac awake.",
+                "Enquanto está na tomada, o serviço mantém o Mac acordado.",
+            );
+            Check::ok(GROUP, id, said)
+        }
+        _ => {
+            let said = lang.pick(
+                "It is not known whether something keeps the Mac awake.",
+                "Não dá para saber se algo mantém o Mac acordado.",
+            );
+            Check::not_checked(GROUP, id, said)
+        }
     })
 }
 

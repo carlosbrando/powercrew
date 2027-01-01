@@ -40,7 +40,7 @@ const NO_SCREEN: [i32; 2] = [112, 125];
 pub fn install(home: &Home, lang: Lang) -> Result<i32> {
     require_launchd(lang)?;
     home.create()?;
-    let lang = remember_language(home, lang, Path::new("/usr/bin/defaults"))?;
+    let lang = remember_language(home, lang, Path::new("/usr/bin/defaults"));
     let path = login_path(&user_shell()).or_else(|| env::var("PATH").ok()).unwrap_or_default();
     let agent = Agent::of(home, lang)?;
     let is_first = !agent.is_installed();
@@ -132,7 +132,23 @@ pub fn is_installed() -> bool {
 
 /// The folder whose service macOS starts at login, when it is not this one.
 pub fn other_home(home: &Home) -> Result<Option<PathBuf>> {
-    Ok(Agent::of(home, Lang::En)?.installed_home().filter(|other| !is_same(other, home.folder())))
+    Ok(Agent::of(home, Lang::En)?.other_home())
+}
+
+/// What to do about the service of another folder. `refused` says what was not done because of it.
+pub fn belongs_to_another(lang: Lang, refused: &str, other: &Path, plist: &Path) -> String {
+    let program = tilde(other.join("bin").join(COMMAND).display());
+    let file = tilde(plist.display());
+    lang.pick(
+        format!(
+            "{refused}, because the service that is installed belongs to another folder. Remove that one first: \
+             `{program} uninstall`. If it is not there any more, delete {file}."
+        ),
+        format!(
+            "{refused}, porque o serviço instalado é de outra pasta. Remova aquela primeiro: `{program} uninstall`. \
+             Se ela não existe mais, apague {file}."
+        ),
+    )
 }
 
 /// Stops the service of this folder and has macOS forget it. The service of another folder is left alone.
@@ -218,6 +234,11 @@ impl<'a> Agent<'a> {
         Some(home_of(Path::new(&unescape(program)))?.to_owned())
     }
 
+    /// The folder of the service that the file starts, when it is not this one.
+    fn other_home(&self) -> Option<PathBuf> {
+        self.installed_home().filter(|other| !is_same(other, self.home.folder()))
+    }
+
     fn is_ours(&self, program: &Path) -> bool {
         home_of(program).is_some_and(|home| is_same(home, self.home.folder()))
     }
@@ -243,6 +264,7 @@ impl<'a> Agent<'a> {
                 ),
             ));
         }
+        self.refuse_to_replace_another()?;
         let path = clean_path(path, &self.home.shims());
         let text = plist(&self.label, self.home, is_default(self.home), &path).with_context(|| {
             self.lang.pick(
@@ -255,6 +277,15 @@ impl<'a> Agent<'a> {
         self.write(&text)?;
         self.load()?;
         self.wait_for_answer()
+    }
+
+    /// The heavy commands of the other folder would wait for a service that is gone.
+    fn refuse_to_replace_another(&self) -> Result<()> {
+        if let Some(other) = self.other_home().filter(|other| other.join("bin").join(COMMAND).exists()) {
+            let refused = self.lang.pick("The new service was not installed", "O serviço novo não foi instalado");
+            bail!(belongs_to_another(self.lang, refused, &other, &self.plist));
+        }
+        Ok(())
     }
 
     fn write(&self, text: &str) -> Result<()> {
@@ -598,41 +629,51 @@ pub fn user_shell() -> PathBuf {
     env::var_os("SHELL").filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/zsh".into()).into()
 }
 
+/// Asks a new terminal to run this script. `ask` runs the command, away from the terminal, and returns what it wanted
+/// to know.
+pub fn ask_shell<T>(shell: &Path, script: &str, ask: impl Fn(&mut Command) -> Option<T>) -> Option<T> {
+    // Unity adds its folder in `.zshrc`, which only an interactive shell reads. One that asks questions there is tried
+    // again without it.
+    ["-ilc", "-lc"].into_iter().find_map(|flags| {
+        // The zsh of macOS would save this as a window of the Terminal.
+        ask(Command::new(shell).args([flags, script]).env("SHELL_SESSIONS_DISABLE", "1"))
+    })
+}
+
+/// Gives the command a session of its own. An interactive shell would take the terminal from us.
+pub fn leave_terminal(command: &mut Command) -> &mut Command {
+    // SAFETY: `setsid` is safe to call between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    }
+}
+
 /// The `PATH` that a new terminal would have.
 pub fn login_path(shell: &Path) -> Option<String> {
     // The start-up files of the shell may print things of their own around it.
     const MARK: &str = "powercrew-path=";
-    let script = format!("printf '\\n{MARK}%s\\n' \"$PATH\"");
-    // Unity adds its folder in `.zshrc`, which only an interactive shell reads. One that asks questions there is tried
-    // again without it.
-    ["-ilc", "-lc"].into_iter().find_map(|flags| {
-        let mut command = Command::new(shell);
-        command.args([flags, &script]);
-        // SAFETY: `setsid` is safe to call between fork and exec.
-        unsafe {
-            command.pre_exec(|| {
-                // An interactive shell would take the terminal from us.
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let said = said_within(&mut command, QUESTION_LIMIT).ok()?;
+    ask_shell(shell, &format!("printf '\\n{MARK}%s\\n' \"$PATH\""), |command| {
+        let said = said_within(leave_terminal(command), QUESTION_LIMIT).ok()?;
         said.lines().find_map(|line| line.strip_prefix(MARK)).map(str::to_owned)
     })
 }
 
 /// Writes down the language of the system, so that the service and the agents speak it too. Returns the one to use.
-fn remember_language(home: &Home, lang: Lang, defaults: &Path) -> Result<Lang> {
+fn remember_language(home: &Home, lang: Lang, defaults: &Path) -> Lang {
     // A settings file with a mistake was already complained about, and is not ours to change.
     if Settings::load(home).map_or(true, |settings| settings.language.is_some()) {
-        return Ok(lang);
+        return lang;
     }
     let Ok(locale) = said_within(Command::new(defaults).args(["read", "-g", "AppleLocale"]), QUESTION_LIMIT) else {
-        return Ok(lang);
+        return lang;
     };
     let language = Lang::from_locale(locale.trim());
-    settings::change(home, "language", language.pick("en", "pt"))?;
-    Ok(Lang::choose(Some(language)))
+    // Without it everything else works.
+    let _ = settings::change(home, "language", language.pick("en", "pt"));
+    Lang::choose(Some(language))
 }
 
 /// Runs a program and returns what it prints. Fails when it does, and when it takes longer than `limit`.
@@ -938,6 +979,27 @@ esac
     }
 
     #[test]
+    fn installing_does_not_take_the_service_away_from_a_folder_that_still_has_its_program() {
+        let mac = Mac::new();
+        let _service = mac.service();
+        let agent = mac.agent();
+        agent.install("/usr/bin").unwrap();
+        let other = Home::at(&mac.place.path().join("other"));
+        fs::create_dir_all(other.bin()).unwrap();
+        fs::write(other.bin().join(COMMAND), "").unwrap();
+        let second = Agent { home: &other, patience: Duration::from_millis(50), ..mac.agent() };
+        let error = second.install("/usr/bin").unwrap_err().to_string();
+        assert!(error.contains("belongs to another folder"), "{error}");
+        assert!(error.contains(&format!("`{} uninstall`", agent.program().display())), "{error}");
+        assert!(agent.is_installed() && greet(&mac.home).is_ok() && mac.calls("bootout") == 0);
+
+        fs::remove_file(agent.program()).unwrap();
+        let error = second.install("/usr/bin").unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "there is no service of this made-up folder: {error}");
+        assert!(second.is_installed());
+    }
+
+    #[test]
     fn the_same_folder_is_known_through_a_link_and_another_one_is_told_apart() {
         let mac = Mac::new();
         let _service = mac.service();
@@ -1070,14 +1132,20 @@ esac
         let defaults = place.path().join("defaults");
         let language = || Settings::load(&home).unwrap().language;
         fake::program(&defaults, "#!/bin/sh\nexit 1\n");
-        remember_language(&home, Lang::En, &defaults).unwrap();
+        remember_language(&home, Lang::En, &defaults);
         assert_eq!(language(), None);
         fake::program(&defaults, "#!/bin/sh\n[ \"$*\" = 'read -g AppleLocale' ] && echo pt_BR\n");
-        remember_language(&home, Lang::En, &defaults).unwrap();
+        remember_language(&home, Lang::En, &defaults);
         assert_eq!(language(), Some(Lang::Pt));
         fake::program(&defaults, "#!/bin/sh\necho en_US\n");
-        remember_language(&home, Lang::En, &defaults).unwrap();
+        remember_language(&home, Lang::En, &defaults);
         assert_eq!(language(), Some(Lang::Pt), "what the owner chose stays");
+
+        fs::remove_file(home.settings()).unwrap();
+        fs::create_dir(home.folder().join(format!("config.toml.{}.tmp", std::process::id()))).unwrap();
+        fake::program(&defaults, "#!/bin/sh\necho pt_BR\n");
+        remember_language(&home, Lang::En, &defaults);
+        assert_eq!(language(), None, "the file could not be written");
     }
 
     #[cfg(target_os = "macos")]

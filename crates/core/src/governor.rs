@@ -92,6 +92,8 @@ pub struct Request {
     pub disk: u64,
     pub claims: Vec<String>,
     pub agent: bool,
+    /// Nobody is at its keyboard, and it has a name for `powercrew wait`.
+    pub detached: bool,
     pub repeatable: bool,
     /// How long it had already waited, for a client that comes back.
     pub waited: Millis,
@@ -168,7 +170,7 @@ pub enum Block {
     /// Nothing of ours can make room for it. The owner has to close something.
     TooBig {
         needs: u64,
-        free: u64,
+        missing: u64,
     },
     /// It is larger than this machine.
     NeverFits {
@@ -424,20 +426,39 @@ impl Governor {
         self.mode == Mode::Observe && (job.early || self.ancestors(job).any(|above| above.early))
     }
 
-    /// The job that this one runs inside of. Agents do not count: what they start asks for its own turn.
+    /// The job that this one runs inside of. An agent alone does not count: what it starts asks for its own turn. One
+    /// that runs inside a script passes on what the script lends.
     fn parent(&self, job: &Job) -> Option<&Job> {
         let parent = self.jobs.get(&job.request.parent?)?;
         // Parents always have a smaller number, so climbing from one to the next ends.
-        (parent.id < job.id && parent.state.is_live() && !parent.request.agent).then_some(parent)
+        let is_above = parent.id < job.id && parent.state.is_live();
+        (is_above && (!parent.request.agent || self.parent(parent).is_some())).then_some(parent)
     }
 
     fn ancestors<'a>(&'a self, job: &Job) -> impl Iterator<Item = &'a Job> {
         std::iter::successors(self.parent(job), |above| self.parent(above))
     }
 
-    /// The top of the family of a job. A family is paused, resumed and ended together.
+    /// A job and everything inside of it, which is paused, resumed and ended together.
+    pub fn family(&self, id: JobId) -> impl Iterator<Item = JobId> {
+        let is_inside = move |job: &&Job| job.id == id || self.ancestors(job).any(|above| above.id == id);
+        self.live().filter(is_inside).map(|job| job.id)
+    }
+
+    /// The top of the family that stops and goes on with this job. An agent is never touched, and neither is the script
+    /// around it, so the family begins below them.
     pub fn root(&self, id: JobId) -> JobId {
-        self.jobs.get(&id).and_then(|job| self.ancestors(job).last()).map_or(id, |top| top.id)
+        let above = |job| self.ancestors(job).take_while(|above| !self.has_agent(above)).last();
+        self.jobs.get(&id).and_then(above).map_or(id, |top| top.id)
+    }
+
+    fn has_agent(&self, job: &Job) -> bool {
+        self.family(job.id).any(|id| self.jobs[&id].request.agent)
+    }
+
+    /// The outermost job around this one, which lends what it holds to all of them.
+    fn outermost(&self, job: &Job) -> JobId {
+        self.ancestors(job).last().map_or(job.id, |top| top.id)
     }
 
     /// What a job may still use, together with what it started and with `newcomer`, if that one runs inside of it. The
@@ -551,13 +572,8 @@ impl Governor {
         for job in self.jobs.values_mut() {
             job.used = if job.state.is_live() { used.get(&job.id).copied().unwrap_or(0) } else { 0 };
         }
-        let peaks: Vec<(JobId, u64)> = self
-            .live()
-            .map(|job| {
-                let inside = |other: &&Job| self.ancestors(other).any(|above| above.id == job.id);
-                (job.id, job.used + self.live().filter(inside).map(|other| other.used).sum::<u64>())
-            })
-            .collect();
+        let peaks: Vec<(JobId, u64)> =
+            self.live().map(|job| (job.id, self.family(job.id).map(|id| self.jobs[&id].used).sum())).collect();
         for (id, sum) in peaks {
             if let Some(job) = self.jobs.get_mut(&id) {
                 job.peak = job.peak.max(sum);
@@ -717,7 +733,7 @@ impl Governor {
             return Err(Block::Disk { needs: job.request.disk, free: disk_free, floor: self.limits.disk_floor });
         }
         let family = above.last().map(|top| top.id);
-        if let Some(other) = self.counted().find(|other| other.alone && Some(self.root(other.id)) != family) {
+        if let Some(other) = self.counted().find(|other| other.alone && Some(self.outermost(other)) != family) {
             return Err(Block::Exclusive { job: other.id });
         }
 
@@ -743,7 +759,7 @@ impl Governor {
         if whole <= limit {
             Err(Block::Memory { needs, free: limit.saturating_sub(taken) })
         } else if whole > most {
-            Err(Block::TooBig { needs, free: (most + needs).saturating_sub(whole) })
+            Err(Block::TooBig { needs, missing: whole - most })
         } else if others.is_empty() {
             Ok(Grant { reserve: needs, alone: true })
         } else {
@@ -762,7 +778,7 @@ impl Governor {
             let users: Vec<&Job> = holders.iter().copied().filter(|holder| !lends(holder)).collect();
             let family = above.last().map(|top| top.id);
             let is_lent = holders.iter().any(|holder| is_above(holder));
-            if is_lent && !users.iter().any(|user| Some(self.root(user.id)) == family) {
+            if is_lent && !users.iter().any(|user| Some(self.outermost(user)) == family) {
                 continue;
             }
             let jobs: Vec<JobId> = users.iter().map(|user| user.id).collect();
@@ -869,7 +885,14 @@ impl Governor {
 
     /// The tops of the families that we may slow down.
     fn roots(&self) -> impl Iterator<Item = &Job> {
-        self.live().filter(|job| !job.adopted && !job.request.agent && self.root(job.id) == job.id)
+        self.live().filter(|job| !job.adopted && !self.has_agent(job) && self.root(job.id) == job.id)
+    }
+
+    /// The families that get somewhere. A script does not when it only waits for somebody who is in line or paused.
+    fn working(&self) -> Vec<&Job> {
+        let waits = self.waiting_inside(|job| matches!(job.state, State::Waiting | State::Frozen { .. }));
+        let works = |id: JobId| self.jobs[&id].state == State::Running && !waits.contains(&id);
+        self.roots().filter(|job| job.state == State::Running && self.family(job.id).any(works)).collect()
     }
 
     /// Closes the warm Editors that nobody uses. They are not running work, so this is done while queueing too.
@@ -879,7 +902,7 @@ impl Governor {
             if short || self.is_wanted(editor.id) { RESIDENT_IDLE_WHEN_WANTED } else { RESIDENT_IDLE }
         };
         let idle: Vec<JobId> = self
-            .roots()
+            .live()
             .filter(|job| matches!(job.state, State::Resident { used } if now.saturating_sub(used) >= patience(job)))
             .map(|job| job.id)
             .collect();
@@ -904,17 +927,18 @@ impl Governor {
         let order = |job: &&Job| (job.request.priority, job.started);
         let can_give_way = |job: &&Job| job.request.priority.gives_way() && job.request.repeatable;
         let gives_way = self.roots().filter(running).filter(can_give_way).max_by_key(order);
-        let several = self.roots().filter(running).count() > 1;
         if let Some(id) = gives_way.map(|job| job.id) {
             // With nobody to give way to, it is the one that grew too much, and that must not repeat for ever.
+            let several = self.roots().filter(running).count() > 1;
             self.end(now, id, if several { EndWhy::GaveWay } else { EndWhy::Memory }, actions);
             return true;
         }
+        let working = self.working();
         // The last one keeps running: with everyone paused, nobody would ever give memory back.
-        if !several {
+        if working.len() < 2 {
             return false;
         }
-        let Some(id) = self.roots().filter(running).max_by_key(order).map(|job| job.id) else { return false };
+        let Some(id) = working.into_iter().max_by_key(order).map(|job| job.id) else { return false };
         self.jobs.get_mut(&id).expect("the job exists").state = State::Frozen { since: now };
         actions.push(Action::Freeze(id));
         true
@@ -944,12 +968,11 @@ impl Governor {
             Color::Yellow => !self.gauge.swap_is_growing() && for_long(self.eased_since, THAWS_AFTER_ORANGE),
             Color::Orange | Color::Red => false,
         };
-        let nobody_runs = !self.roots().any(|job| job.state == State::Running);
-        if !calm && !nobody_runs {
+        if !calm && !self.working().is_empty() {
             return false;
         }
         let next = self
-            .roots()
+            .live()
             .filter_map(|job| match job.state {
                 State::Frozen { since } => Some((job.request.priority, since, job.id)),
                 _ => None,
@@ -972,11 +995,11 @@ impl Governor {
         actions.push(Action::End { job: id, again, why });
     }
 
-    /// Ends a job because the owner asked.
+    /// Ends a job because the owner asked. An agent that somebody has open is for them to close.
     pub fn stop(&mut self, now: Millis, id: JobId) -> Option<Action> {
         let root = self.root(id);
         let job = self.jobs.get(&root)?;
-        if !job.state.is_live() || job.adopted || job.request.agent {
+        if !job.state.is_live() || job.adopted || (job.request.agent && !job.request.detached) {
             return None;
         }
         let mut actions = Vec::new();

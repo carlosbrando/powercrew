@@ -3,7 +3,7 @@
 //! Everything it changes outside its own folder is written down first, with a copy of the file as it was. A file that
 //! nobody touched since goes back to that copy; from any other, only our part is taken out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf, absolute};
@@ -20,18 +20,18 @@ use sha2::{Digest, Sha256};
 use crate::What;
 use crate::hook;
 use crate::launchd::{login_path, user_shell};
-use crate::paths::{Home, name_of, user_home, write_atomically};
-use crate::settings::Settings;
+use crate::paths::{Home, claude_folder, name_of, named_by, user_home, write_atomically};
 use crate::text::{self, Lang};
 
-pub fn connect(home: &Home, lang: Lang, what: What, folders: &[PathBuf]) -> Result<i32> {
+/// `mode` is the one that the service works in now.
+pub fn connect(home: &Home, lang: Lang, mode: Mode, what: What, folders: &[PathBuf]) -> Result<i32> {
     let owner = Owner::find()?;
     let done = match what {
         What::Shell | What::Agents => connect_programs(home, &owner, lang, what, &search_path())?,
-        What::Claude => connect_claude(home, &owner, lang, &claude_folders(&owner, folders)?)?,
+        What::Claude => connect_claude(home, &owner, lang, &claude_folders(&owner, folders)?, &search_path())?,
     };
     println!("{}", connected(lang, what, &done));
-    if !done.names.is_empty() && Settings::load_or_default(home).mode < Mode::Queue {
+    if !done.names.is_empty() && mode < Mode::Queue {
         let text = lang.pick(
             "For now nothing waits. `powercrew mode queue` makes heavy work wait for its turn.",
             "Por enquanto nada espera. `powercrew mode queue` faz o trabalho pesado esperar a vez.",
@@ -103,15 +103,31 @@ fn state_of(home: &Home, owner: &Path) -> Connections {
 /// Where the owner keeps things.
 struct Owner {
     home: PathBuf,
+    /// The name of the shell that their terminals open.
+    shell: String,
     /// The folder of the zsh files, when it is not the home folder.
     zsh: Option<PathBuf>,
+    fish: PathBuf,
+    claude: PathBuf,
     applications: PathBuf,
 }
 
 impl Owner {
     fn find() -> Result<Owner> {
-        let zsh = env::var_os("ZDOTDIR").filter(|folder| !folder.is_empty()).map(PathBuf::from);
-        Ok(Owner { home: user_home()?, zsh, applications: "/Applications".into() })
+        let home = user_home()?;
+        Ok(Owner {
+            shell: name_of(&user_shell()),
+            zsh: named_by("ZDOTDIR"),
+            fish: named_by("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("fish"),
+            claude: absolute(claude_folder()?)?,
+            applications: "/Applications".into(),
+            home,
+        })
+    }
+
+    /// Whether their shell reads the files that we change.
+    fn is_covered(&self) -> bool {
+        matches!(self.shell.as_str(), "zsh" | "bash" | "fish")
     }
 
     /// The files that put us in front of `PATH`. In a login shell macOS rearranges it after `.zshenv`, and `.zshrc`
@@ -125,9 +141,15 @@ impl Owner {
             files.retain(|file| file.exists() || !file.ends_with(".zshenv"));
             files.insert(0, first);
         }
-        let bash = [".bash_profile", ".bashrc", ".profile"].map(|name| self.home.join(name));
-        files.extend(bash.into_iter().filter(|file| file.exists()));
-        files
+        // A login shell reads only the first of these, so a new one would hide the others.
+        let login = [".bash_profile", ".bash_login", ".profile"].map(|name| self.home.join(name));
+        let created = (!login.iter().any(|file| file.exists())).then(|| login[0].clone());
+        let bash = login.into_iter().chain([self.home.join(".bashrc")]).filter(|file| file.exists());
+        files.extend(bash.chain(created));
+        if self.shell == "fish" || self.fish.exists() {
+            files.push(self.fish.join("conf.d/powercrew.fish"));
+        }
+        distinct(files)
     }
 
     /// Places where a program may be without being in `PATH`.
@@ -140,6 +162,13 @@ impl Owner {
             _ => None,
         }
     }
+}
+
+/// Without the files that are another name of one before them.
+fn distinct(files: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let is_new = |file: &PathBuf| seen.insert(fs::canonicalize(file).unwrap_or_else(|_| file.clone()));
+    files.into_iter().filter(is_new).collect()
 }
 
 /// A path as people say it, without the name of the owner in it.
@@ -155,6 +184,8 @@ fn short(owner: &Path, path: &Path) -> String {
 #[serde(default)]
 struct Changes {
     shell: bool,
+    /// What `shell` does, when it was only turned on for the hook of Claude Code.
+    shell_for_claude: bool,
     agents: bool,
     files: Vec<Change>,
     /// What other parts of Powercrew keep in the same file.
@@ -168,6 +199,9 @@ struct Change {
     what: Owned,
     /// The copy of the file as it was. Without one, there was no file.
     backup: Option<String>,
+    /// The topmost folder that did not exist either.
+    #[serde(default)]
+    folder: Option<PathBuf>,
     /// The digest of what we wrote. While the file still has it, nobody touched it since.
     written: String,
 }
@@ -192,8 +226,21 @@ impl Changes {
         write(&home.changes(), &serde_json::to_string_pretty(self)?)
     }
 
+    /// Whether we stand in front of programs because of this.
+    fn are_for(&mut self, what: What) -> &mut bool {
+        match what {
+            What::Shell => &mut self.shell,
+            What::Agents => &mut self.agents,
+            What::Claude => &mut self.shell_for_claude,
+        }
+    }
+
     fn of(&self, path: &Path) -> Option<&Change> {
         self.files.iter().find(|change| change.path == path)
+    }
+
+    fn has_claude(&self) -> bool {
+        self.files.iter().any(|change| change.what == Owned::Claude)
     }
 
     fn forget(&mut self, path: &Path) {
@@ -386,10 +433,15 @@ fn put(home: &Home, changes: &mut Changes, path: &Path, part: &Part) -> Result<(
         }
         None => None,
     };
+    let folder = match changes.of(path) {
+        Some(change) => change.folder.clone(),
+        None => path.ancestors().skip(1).take_while(|folder| !folder.exists()).last().map(Path::to_owned),
+    };
     changes.forget(path);
     let written = digest(&wanted);
-    changes.files.push(Change { path: path.to_owned(), what: part.owned(), backup, written });
+    changes.files.push(Change { path: path.to_owned(), what: part.owned(), backup, folder, written });
     changes.save(home)?;
+    path.parent().map_or(Ok(()), fs::create_dir_all)?;
     if now.as_deref() != Some(&wanted) { write(path, &wanted) } else { Ok(()) }
 }
 
@@ -407,6 +459,10 @@ fn take_out(home: &Home, changes: &mut Changes, path: &Path, part: &Part) -> Res
     if let Some(change) = changes.of(path).cloned() {
         changes.forget(path);
         changes.save(home)?;
+        let ours = |folder: &&Path| change.folder.as_ref().is_some_and(|top| folder.starts_with(top));
+        for folder in path.ancestors().skip(1).take_while(ours) {
+            let _ = fs::remove_dir(folder);
+        }
         if let Some(backup) = change.backup {
             let _ = fs::remove_file(backups(home).join(backup));
             let _ = fs::remove_dir(backups(home));
@@ -420,6 +476,12 @@ fn take_out(home: &Home, changes: &mut Changes, path: &Path, part: &Part) -> Res
 struct Done {
     /// Programs or folders.
     names: Vec<String>,
+    /// The programs, when the names are folders and this changed too.
+    programs: Option<Vec<String>>,
+    /// The shell of the owner, when it reads none of our files.
+    uncovered: Option<String>,
+    /// Whether the hook of Claude Code is left without what it needs.
+    alone: bool,
     /// Files that could not be changed, and why.
     failures: Vec<(String, String)>,
 }
@@ -434,21 +496,22 @@ fn names_of(what: What) -> &'static [&'static str] {
     if what == What::Agents { AGENTS } else { SHIMS }
 }
 
-fn installed(home: &Home, lang: Lang) -> Result<()> {
+/// Refuses before anything changes.
+fn check_home(home: &Home, lang: Lang) -> Result<()> {
     if !home.bin().join(COMMAND).is_file() {
         bail!(lang.pick("powercrew is not installed yet", "o powercrew ainda não está instalado"));
     }
-    Ok(())
-}
-
-fn connect_programs(home: &Home, owner: &Owner, lang: Lang, what: What, search: &[PathBuf]) -> Result<Done> {
-    installed(home, lang)?;
     if home.folder().to_str().is_none_or(|folder| folder.contains([':', '\n'])) {
         bail!(lang.pick(
             "a folder with `:` in its name cannot go in PATH; set POWERCREW_HOME to another one",
             "uma pasta com `:` no nome não pode entrar no PATH; aponte POWERCREW_HOME para outra",
         ));
     }
+    Ok(())
+}
+
+fn connect_programs(home: &Home, owner: &Owner, lang: Lang, what: What, search: &[PathBuf]) -> Result<Done> {
+    check_home(home, lang)?;
     let mut changes = Changes::load(home)?;
     let mut programs = load_programs(home);
     let mut done = Done::default();
@@ -467,11 +530,15 @@ fn connect_programs(home: &Home, owner: &Owner, lang: Lang, what: What, search: 
     if done.names.is_empty() {
         return Ok(done);
     }
+    done.uncovered = (!owner.is_covered()).then(|| owner.shell.clone());
+    // Where the others are found, so is the command that they speak of.
+    link(home, COMMAND)?;
     write(&home.shell_env(), &shell_env(home, &owner.home)?)?;
-    *(if what == What::Agents { &mut changes.agents } else { &mut changes.shell }) = true;
+    *changes.are_for(what) = true;
     changes.save(home)?;
-    let part = Part::Lines(shell_lines(home));
     for path in owner.shell_files() {
+        let is_fish = path.extension().is_some_and(|kind| kind == "fish");
+        let part = Part::Lines(if is_fish { fish_lines(home, &owner.home)? } else { shell_lines(home) });
         if let Err(error) = put(home, &mut changes, &path, &part) {
             done.failed(owner, &path, &error);
         }
@@ -484,24 +551,27 @@ fn disconnect_programs(home: &Home, owner: &Owner, what: What) -> Result<Done> {
     let mut changes = Changes::load(home).unwrap_or_default();
     let mut programs = load_programs(home);
     let mut done = Done::default();
-    for name in names_of(what) {
+    *changes.are_for(what) = false;
+    if what == What::Shell {
+        changes.shell_for_claude = false;
+    }
+    let gone = if what == What::Claude && changes.shell { &[] } else { names_of(what) };
+    for name in gone {
         if programs.contains_key(*name) {
             done.names.push((*name).to_owned());
         }
         unlink(home, name, &mut programs)?;
     }
     save_programs(home, &programs)?;
-    *(if what == What::Agents { &mut changes.agents } else { &mut changes.shell }) = false;
-    if changes.shell || changes.agents {
+    done.alone = what == What::Shell && changes.has_claude();
+    if changes.shell || changes.shell_for_claude || changes.agents {
         changes.save(home)?;
         return Ok(done);
     }
     let part = Part::Lines(shell_lines(home));
-    let mut files: Vec<PathBuf> = owner.shell_files();
-    files.extend(changes.files.iter().filter(|change| change.what == Owned::Shell).map(|change| change.path.clone()));
-    files.sort();
-    files.dedup();
-    for path in files {
+    let known: Vec<PathBuf> =
+        changes.files.iter().filter(|change| change.what == Owned::Shell).map(|change| change.path.clone()).collect();
+    for path in distinct(known.into_iter().chain(owner.shell_files())) {
         // A file that we never changed and cannot read is not our business.
         let known = changes.of(&path).is_some();
         if let (true, Err(error)) = (known, take_out(home, &mut changes, &path, &part)) {
@@ -509,6 +579,7 @@ fn disconnect_programs(home: &Home, owner: &Owner, what: What) -> Result<Done> {
         }
     }
     remove_if_there(&home.shell_env())?;
+    remove_if_there(&home.shims().join(COMMAND))?;
     // Terminals that are still open have this folder in `PATH`, and an absent folder does no harm there.
     let _ = fs::remove_dir(home.shims());
     finish(home, &changes)?;
@@ -517,7 +588,8 @@ fn disconnect_programs(home: &Home, owner: &Owner, what: What) -> Result<Done> {
 
 /// Leaves no list of changes behind when there are none.
 fn finish(home: &Home, changes: &Changes) -> Result<()> {
-    let none = !changes.shell && !changes.agents && changes.files.is_empty() && changes.others.is_empty();
+    let connected = changes.shell || changes.shell_for_claude || changes.agents || !changes.files.is_empty();
+    let none = !connected && changes.others.is_empty();
     if none { remove_if_there(&home.changes()) } else { changes.save(home) }
 }
 
@@ -587,15 +659,44 @@ fn shell_lines(home: &Home) -> String {
     format!("[ ! -r {file} ] || . {file}\n")
 }
 
+/// The same for fish, which reads this file before others that put their own folders first. What a command gets in a
+/// `PATH` of its own stays as it is.
+fn fish_lines(home: &Home, owner: &Path) -> Result<String> {
+    let shims = quoted(&home.shims())?;
+    let own_folder = own_folder(home, owner, "    set -gx POWERCREW_HOME ")?;
+    Ok(format!(
+        r#"# Written by powercrew. `powercrew disconnect shell` takes it out.
+if test -d {shims}
+    function _powercrew_first --on-variable PATH
+        set -l shims {shims}
+        if not set -q _powercrew_busy; and test "$PATH[1]" != $shims
+            set -g _powercrew_busy
+            set PATH $shims (string match --invert -- $shims $PATH)
+            set -e _powercrew_busy
+        end
+    end
+    _powercrew_first
+{own_folder}end
+"#
+    ))
+}
+
+fn quoted(path: &Path) -> Result<String> {
+    path.to_str().map(shell::quote).context("the path of our folder is not readable text")
+}
+
+/// The line that says where we are, when it is not the usual place.
+fn own_folder(home: &Home, owner: &Path, before: &str) -> Result<String> {
+    if home.folder() == owner.join(".powercrew") {
+        return Ok(String::new());
+    }
+    Ok(format!("{before}{}\n", quoted(home.folder())?))
+}
+
 /// Puts our folder first in `PATH`, wherever it was. For sh, bash and zsh, as many times as it is read.
 fn shell_env(home: &Home, owner: &Path) -> Result<String> {
-    let text = |path: &Path| path.to_str().map(shell::quote).context("the path of our folder is not readable text");
-    let own_folder = if home.folder() == owner.join(".powercrew") {
-        String::new()
-    } else {
-        format!("export POWERCREW_HOME={}\n", text(home.folder())?)
-    };
-    let shims = text(&home.shims())?;
+    let own_folder = own_folder(home, owner, "export POWERCREW_HOME=")?;
+    let shims = quoted(&home.shims())?;
     Ok(format!(
         r#"# Written by powercrew. `powercrew disconnect shell` takes it out.
 _powercrew_shims={shims}
@@ -620,13 +721,13 @@ unset _powercrew_shims _powercrew_path
 /// The settings folders that were asked for, or the usual one.
 fn claude_folders(owner: &Owner, asked: &[PathBuf]) -> Result<Vec<PathBuf>> {
     if asked.is_empty() {
-        return Ok(vec![owner.home.join(".claude")]);
+        return Ok(vec![owner.claude.clone()]);
     }
     asked.iter().map(|folder| absolute(folder).context("a folder without a name")).collect()
 }
 
-fn connect_claude(home: &Home, owner: &Owner, lang: Lang, folders: &[PathBuf]) -> Result<Done> {
-    installed(home, lang)?;
+fn connect_claude(home: &Home, owner: &Owner, lang: Lang, folders: &[PathBuf], search: &[PathBuf]) -> Result<Done> {
+    check_home(home, lang)?;
     let part = Part::hook(home)?;
     // Every folder is checked before the first one is changed.
     for folder in folders {
@@ -655,17 +756,24 @@ fn connect_claude(home: &Home, owner: &Owner, lang: Lang, folders: &[PathBuf]) -
             Err(error) => done.failed(owner, &path, &error),
         }
     }
+    // The hook only sends the work to the background. What waits there is the program in front of it.
+    if !done.names.is_empty() && !changes.shell {
+        let shell = connect_programs(home, owner, lang, What::Claude, search)?;
+        done.programs = (!changes.shell_for_claude).then_some(shell.names);
+        done.uncovered = shell.uncovered;
+        done.failures.extend(shell.failures);
+    }
     Ok(done)
 }
 
-/// Without folders, all that were connected, and the usual one.
+/// Without folders, all that were connected, and the usual ones.
 fn disconnect_claude(home: &Home, owner: &Owner, folders: &[PathBuf]) -> Result<Done> {
     let part = Part::hook(home)?;
     let mut changes = Changes::load(home).unwrap_or_default();
     let mut done = Done::default();
     let mut files: Vec<PathBuf> = folders.iter().map(|folder| folder.join("settings.json")).collect();
     if folders.is_empty() {
-        files.push(owner.home.join(".claude/settings.json"));
+        files.extend([&owner.claude, &owner.home.join(".claude")].map(|folder| folder.join("settings.json")));
         let ours = changes.files.iter().filter(|change| change.what == Owned::Claude);
         files.extend(ours.map(|change| change.path.clone()));
     }
@@ -680,6 +788,11 @@ fn disconnect_claude(home: &Home, owner: &Owner, folders: &[PathBuf]) -> Result<
         }
     }
     finish(home, &changes)?;
+    if changes.shell_for_claude && !changes.has_claude() {
+        let shell = disconnect_programs(home, owner, What::Claude)?;
+        done.programs = (!shell.names.is_empty()).then_some(shell.names);
+        done.failures.extend(shell.failures);
+    }
     Ok(done)
 }
 
@@ -704,7 +817,11 @@ fn connected(lang: Lang, what: What, done: &Done) -> String {
             ),
         };
     }
-    let change = match what {
+    let mut said = vec![match what {
+        What::Shell if done.uncovered.is_some() => lang.pick(
+            format!("Powercrew now stands in front of {names} for your agents."),
+            format!("O powercrew agora fica na frente de {names} para os agentes."),
+        ),
         What::Shell => lang.pick(
             format!("Powercrew now stands in front of {names}, for you and for your agents."),
             format!("O powercrew agora fica na frente de {names}, tanto para você quanto para os agentes."),
@@ -715,21 +832,46 @@ fn connected(lang: Lang, what: What, done: &Done) -> String {
         ),
         What::Claude => lang.pick(
             format!(
-                "Claude Code ({names}) now sends heavy commands through `powercrew run`, also in the sessions that are \
-                 open. Commands that your permission rules name stay as they are; `powercrew connect shell` covers them."
+                "Claude Code ({names}) now sends heavy commands to the background, where they wait for their turn."
             ),
             format!(
-                "O Claude Code ({names}) agora manda os comandos pesados pelo `powercrew run`, também nas conversas já \
-                 abertas. Os comandos citados nas suas regras de permissão ficam como estão; o \
-                 `powercrew connect shell` cuida deles."
+                "O Claude Code ({names}) agora manda os comandos pesados para o segundo plano, onde esperam a vez."
             ),
         ),
-    };
-    let reopen = lang.pick(
-        "Close and reopen your terminals and agents so that they notice.",
-        "Feche e abra de novo os terminais e os agentes para que percebam.",
-    );
-    if what == What::Claude { change } else { format!("{change}\n{reopen}") }
+    }];
+    match &done.programs {
+        Some(programs) if programs.is_empty() => {
+            let wanted = names_of(what).join(", ");
+            said.push(lang.pick(
+                format!("None of these is installed yet: {wanted}. After installing one, run this again."),
+                format!("Nenhum destes está instalado ainda: {wanted}. Depois de instalar um, rode isto de novo."),
+            ));
+        }
+        Some(programs) => {
+            let programs = listed(lang, programs);
+            said.push(lang.pick(
+                format!("For that, Powercrew now also stands in front of {programs}, as with `powercrew connect shell`."),
+                format!("Para isso, o powercrew agora também fica na frente de {programs}, como com `powercrew connect shell`."),
+            ));
+        }
+        None => {}
+    }
+    if let Some(shell) = &done.uncovered {
+        said.push(lang.pick(
+            format!("Your shell, `{shell}`, is not covered. There, put `powercrew run --` in front of the command."),
+            format!("O seu shell, `{shell}`, fica de fora. Nele, coloque `powercrew run --` na frente do comando."),
+        ));
+    }
+    if what != What::Claude || done.programs.as_ref().is_some_and(|programs| !programs.is_empty()) {
+        said.push(
+            lang.pick(
+                "Close and reopen your terminals and agents so that they notice.",
+                "Feche e abra de novo os terminais e os agentes para que percebam.",
+            )
+            .to_owned(),
+        );
+    }
+    said.join("\n")
 }
 
 fn disconnected(lang: Lang, what: What, done: &Done) -> String {
@@ -737,16 +879,32 @@ fn disconnected(lang: Lang, what: What, done: &Done) -> String {
     if done.names.is_empty() {
         return lang.pick("There was nothing to take out.", "Não havia nada para desfazer.").to_owned();
     }
-    match what {
-        What::Claude => lang.pick(
-            format!("Claude Code ({names}) runs its commands by itself again."),
-            format!("O Claude Code ({names}) voltou a rodar os comandos sozinho."),
-        ),
-        _ => lang.pick(
+    let gone = |names: &str| {
+        lang.pick(
             format!("Powercrew no longer stands in front of {names}. Open terminals keep working."),
             format!("O powercrew saiu da frente de {names}. Os terminais abertos continuam funcionando."),
-        ),
+        )
+    };
+    let mut said = match what {
+        What::Claude => vec![lang.pick(
+            format!("Claude Code ({names}) runs its commands by itself again."),
+            format!("O Claude Code ({names}) voltou a rodar os comandos sozinho."),
+        )],
+        _ => vec![gone(&names)],
+    };
+    said.extend(done.programs.as_ref().map(|programs| gone(&listed(lang, programs))));
+    if done.alone {
+        said.push(
+            lang.pick(
+                "The heavy commands of Claude Code no longer wait for their turn either. `powercrew connect shell` \
+                 brings that back, and `powercrew disconnect claude` takes out the rest.",
+                "Os comandos pesados do Claude Code também não esperam mais a vez. `powercrew connect shell` faz isso \
+                 voltar, e `powercrew disconnect claude` tira o resto.",
+            )
+            .to_owned(),
+        );
     }
+    said.join("\n")
 }
 
 /// Tells what could not be changed. The exit code.
@@ -784,7 +942,14 @@ mod tests {
             ["dotnet", "cargo", "claude"].iter().for_each(|name| program(&programs.join(name)));
             let home = Home::at(&person.join(".powercrew"));
             program(&home.bin().join(COMMAND));
-            let owner = Owner { applications: person.join("Applications"), home: person, zsh: None };
+            let owner = Owner {
+                shell: "zsh".into(),
+                zsh: None,
+                fish: person.join(".config/fish"),
+                claude: person.join(".claude"),
+                applications: person.join("Applications"),
+                home: person,
+            };
             Place { _folder: folder, home, owner, programs }
         }
 
@@ -808,7 +973,8 @@ mod tests {
         }
 
         fn connect_claude(&self) -> Result<Done> {
-            connect_claude(&self.home, &self.owner, Lang::En, &claude_folders(&self.owner, &[]).unwrap())
+            let folders = claude_folders(&self.owner, &[]).unwrap();
+            connect_claude(&self.home, &self.owner, Lang::En, &folders, std::slice::from_ref(&self.programs))
         }
 
         fn disconnect_claude(&self) -> Done {
@@ -951,6 +1117,99 @@ mod tests {
     }
 
     #[test]
+    fn fish_gets_a_file_when_it_is_in_use() {
+        let mut place = Place::new();
+        let file = place.owner.fish.join("conf.d/powercrew.fish");
+        assert!(!place.owner.shell_files().contains(&file));
+        for shell in ["fish", "zsh"] {
+            place.owner.shell = shell.into();
+            let before = place.everything();
+            place.connect(What::Shell);
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(text.starts_with(BEGIN) && text.ends_with(&format!("{END}\n")));
+            place.disconnect(What::Shell);
+            assert_eq!(place.everything(), before, "the folders that we created are gone too");
+            fs::create_dir_all(&place.owner.fish).unwrap();
+        }
+    }
+
+    #[test]
+    fn fish_finds_us_first_whatever_it_reads_later() {
+        let mut place = Place::new();
+        place.owner.shell = "fish".into();
+        place.connect(What::Shell);
+        let later = format!("set PATH {} $PATH", shell::quote(place.programs.to_str().unwrap()));
+        let shims = place.home.shims().display().to_string();
+        for (line, expected) in [
+            ("command -v dotnet; command -v powercrew", format!("{shims}/dotnet\n{shims}/powercrew")),
+            (&format!("{later}; command -v dotnet"), format!("{shims}/dotnet")),
+            (&format!("{later}; count (string match -- {} $PATH)", shell::quote(&shims)), "1".into()),
+            ("begin; set -lx PATH /x /y; echo $PATH; end", "/x /y".into()),
+            ("set -e PATH; echo ok", "ok".into()),
+            ("echo \"$POWERCREW_HOME\"", String::new()),
+        ] {
+            place.shell("fish", "-c", line).inspect(|said| assert_eq!(*said, expected, "{line}"));
+        }
+    }
+
+    #[test]
+    fn a_shell_that_we_do_not_know_is_named() {
+        let mut place = Place::new();
+        place.owner.shell = "nu".into();
+        let said = connected(Lang::En, What::Shell, &place.connect(What::Shell));
+        assert!(said.contains("`nu`") && !said.contains("for you and"), "{said}");
+        let said = connected(Lang::En, What::Shell, &Place::new().connect(What::Shell));
+        assert!(said.contains("for you and for your agents"), "{said}");
+    }
+
+    #[test]
+    fn a_bash_without_files_of_its_own_gets_one() {
+        let place = Place::new();
+        let before = place.everything();
+        place.connect(What::Shell);
+        let shim = place.home.shims().join("dotnet").display().to_string();
+        place.shell("bash", "-lc", "command -v dotnet").inspect(|found| assert_eq!(*found, shim));
+        place.disconnect(What::Shell);
+        assert_eq!(place.everything(), before);
+
+        for name in [".bash_login", ".profile"] {
+            place.write(name, "A=1\n");
+            place.connect(What::Shell);
+            assert!(!place.owner.home.join(".bash_profile").exists(), "bash would read it instead of {name}");
+            assert!(place.read(name).contains(BEGIN));
+            place.disconnect(What::Shell);
+            fs::remove_file(place.owner.home.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_with_two_names_is_changed_once() {
+        for names in [&[".zshenv", ".zprofile"][..], &[".zprofile", ".zshrc", ".bashrc"]] {
+            let place = Place::new();
+            place.write("dotfiles/z", "a=1");
+            for name in names {
+                symlink("dotfiles/z", place.owner.home.join(name)).unwrap();
+            }
+            let before = place.everything();
+            place.connect(What::Shell);
+            place.connect(What::Shell);
+            assert_eq!(place.read("dotfiles/z").matches(BEGIN).count(), 1);
+            place.disconnect(What::Shell);
+            assert_eq!(place.everything(), before);
+        }
+    }
+
+    #[test]
+    fn a_shell_that_finds_us_first_finds_powercrew_too() {
+        let place = Place::new();
+        place.connect(What::Agents);
+        let line = "powercrew";
+        place.shell("bash", "-lc", line).inspect(|said| assert_eq!(said, "real powercrew"));
+        place.shell("zsh", "-c", line).inspect(|said| assert_eq!(said, "real powercrew"));
+        assert_eq!(place.home.stranger().unwrap(), None);
+    }
+
+    #[test]
     fn shell_and_agents_are_connected_apart() {
         let place = Place::new();
         let before = place.everything();
@@ -1018,7 +1277,7 @@ mod tests {
         let other = place.owner.home.join(".config/zsh");
         fs::create_dir_all(&other).unwrap();
         place.owner.zsh = Some(other.clone());
-        assert_eq!(place.owner.shell_files(), [".zshenv", ".zprofile", ".zshrc"].map(|name| other.join(name)));
+        assert_eq!(place.owner.shell_files()[..3], [".zshenv", ".zprofile", ".zshrc"].map(|name| other.join(name)));
         place.write(".zshenv", &format!("export ZDOTDIR={}\n", shell::quote(other.to_str().unwrap())));
         place.write(".config/zsh/.zprofile", &rearranges(&place));
         let before = place.everything();
@@ -1140,7 +1399,7 @@ mod tests {
         let place = Place::new();
         place.write("good/settings.json", "{}");
         let folders = [place.owner.home.join("good"), place.owner.home.join(".claude")];
-        let connect = || connect_claude(&place.home, &place.owner, Lang::En, &folders);
+        let connect = || connect_claude(&place.home, &place.owner, Lang::En, &folders, &[]);
         assert!(connect().unwrap_err().to_string().contains("~/.claude"));
         for wrong in
             ["{ // a comment\n}", "[]", "{\"hooks\": []}", "{\"hooks\": {\"PreToolUse\": {}}}", "{\"sandbox\": true}"]
@@ -1154,11 +1413,88 @@ mod tests {
     }
 
     #[test]
+    fn claude_brings_the_shell_part_and_every_order_gives_the_files_back() {
+        type Step = (fn(&Place), &'static str);
+        let steps: [Step; 6] = [
+            (|place| drop(place.connect_claude().unwrap()), "+claude"),
+            (|place| drop(place.connect(What::Shell)), "+shell"),
+            (|place| drop(place.connect(What::Agents)), "+agents"),
+            (|place| drop(place.disconnect_claude()), "-claude"),
+            (|place| drop(place.disconnect(What::Shell)), "-shell"),
+            (|place| drop(place.disconnect(What::Agents)), "-agents"),
+        ];
+        // Any three steps, and then everything is taken out.
+        let orders = (0..6usize.pow(3)).map(|order| [order % 6, order / 6 % 6, order / 36, 3, 4, 5]);
+        for order in orders {
+            let place = Place::new();
+            place.write(".claude/settings.json", SETTINGS);
+            place.write(".zshrc", "mine");
+            let before = place.everything();
+            let (mut shell, mut agents, mut claude, mut brought) = (false, false, false, false);
+            for step in order {
+                steps[step].0(&place);
+                match steps[step].1 {
+                    "+claude" => (claude, brought) = (true, brought || !shell),
+                    "+shell" => shell = true,
+                    "+agents" => agents = true,
+                    "-claude" => (claude, brought) = (false, false),
+                    "-shell" => (shell, brought) = (false, false),
+                    _ => agents = false,
+                }
+                let order = order.map(|step| steps[step].1);
+                let shims = place.home.shims();
+                assert_eq!(shims.join("cargo").is_symlink(), shell || brought, "{order:?}");
+                assert_eq!(shims.join("claude").is_symlink(), agents, "{order:?}");
+                assert_eq!(place.read(".zshrc") != "mine", shell || brought || agents, "{order:?}");
+                assert_eq!(place.read(".claude/settings.json") != SETTINGS, claude, "{order:?}");
+            }
+            assert_eq!(place.everything(), before, "{:?}", order.map(|step| steps[step].1));
+        }
+    }
+
+    #[test]
+    fn what_the_hook_needs_is_said_when_it_comes_and_when_it_goes() {
+        let place = Place::new();
+        fs::create_dir_all(&place.owner.claude).unwrap();
+        let first = connected(Lang::En, What::Claude, &place.connect_claude().unwrap());
+        assert!(first.contains("in front of dotnet and cargo, as with `powercrew connect shell`"), "{first}");
+        let again = connected(Lang::En, What::Claude, &place.connect_claude().unwrap());
+        assert!(!again.contains("connect shell"), "{again}");
+        let gone = disconnected(Lang::En, What::Claude, &place.disconnect_claude());
+        assert!(gone.contains("(~/.claude)") && gone.contains("in front of dotnet and cargo"), "{gone}");
+
+        place.connect_claude().unwrap();
+        let alone = disconnected(Lang::En, What::Shell, &place.disconnect(What::Shell));
+        assert!(alone.contains("no longer wait"), "{alone}");
+        place.disconnect_claude();
+        place.connect(What::Shell);
+        assert!(!disconnected(Lang::En, What::Shell, &place.disconnect(What::Shell)).contains("Claude Code"));
+
+        let folders = [place.owner.claude.clone()];
+        let none = connect_claude(&place.home, &place.owner, Lang::En, &folders, &[]).unwrap();
+        assert!(connected(Lang::En, What::Claude, &none).contains("None of these is installed yet"));
+    }
+
+    #[test]
+    fn claude_code_may_keep_its_settings_elsewhere() {
+        let mut place = Place::new();
+        place.write(".claude/settings.json", "{}");
+        place.write(".config/claude/settings.json", "{}");
+        let before = place.everything();
+        place.owner.claude = place.owner.home.join(".config/claude");
+        assert_eq!(place.connect_claude().unwrap().names, ["~/.config/claude"]);
+        assert_eq!(place.read(".claude/settings.json"), "{}");
+        place.owner.claude = place.owner.home.join(".claude");
+        assert_eq!(place.disconnect_claude().names, ["~/.config/claude"]);
+        assert_eq!(place.everything(), before);
+    }
+
+    #[test]
     fn other_claude_folders_are_remembered() {
         let place = Place::new();
         let work = place.owner.home.join(".claude-work");
         fs::create_dir_all(&work).unwrap();
-        connect_claude(&place.home, &place.owner, Lang::En, std::slice::from_ref(&work)).unwrap();
+        connect_claude(&place.home, &place.owner, Lang::En, std::slice::from_ref(&work), &[]).unwrap();
         assert_eq!(place.disconnect_claude().names, ["~/.claude-work"]);
         assert!(!work.join("settings.json").exists());
     }
@@ -1208,9 +1544,16 @@ mod tests {
 
     #[test]
     fn everything_is_said_in_both_languages_without_the_name_of_the_person() {
-        let done = Done { names: vec!["~/.claude".into(), "b".into(), "c".into()], failures: Vec::new() };
+        let done = Done { names: vec!["~/.claude".into(), "b".into(), "c".into()], ..Done::default() };
+        let more = Done {
+            names: vec!["a".into()],
+            programs: Some(vec!["cargo".into()]),
+            uncovered: Some("nu".into()),
+            alone: true,
+            ..Done::default()
+        };
         for what in [What::Shell, What::Agents, What::Claude] {
-            for done in [&done, &Done::default()] {
+            for done in [&done, &more, &Done::default()] {
                 assert_ne!(connected(Lang::En, what, done), connected(Lang::Pt, what, done));
                 assert_ne!(disconnected(Lang::En, what, done), disconnected(Lang::Pt, what, done));
             }

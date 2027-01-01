@@ -173,7 +173,7 @@ impl World {
             Action::Freeze(id) => self.set_frozen(id, true),
             Action::Thaw(id) => self.set_frozen(id, false),
             Action::End { job, again, .. } => {
-                for id in self.family(job) {
+                for id in self.governor.family(job).collect::<Vec<_>>() {
                     self.jobs.get_mut(&id).unwrap().ending = Some((second + 2, again && id == job));
                 }
             }
@@ -185,12 +185,8 @@ impl World {
         }
     }
 
-    fn family(&self, root: JobId) -> Vec<JobId> {
-        self.jobs.keys().copied().filter(|id| self.governor.root(*id) == root).collect()
-    }
-
     fn set_frozen(&mut self, root: JobId, frozen: bool) {
-        for id in self.family(root) {
+        for id in self.governor.family(root).collect::<Vec<_>>() {
             self.jobs.get_mut(&id).unwrap().frozen = frozen;
         }
     }

@@ -4,7 +4,8 @@ Thank you for helping. Issues and pull requests can be in English or in Portugue
 
 ## Build and test
 
-You need [rustup](https://rustup.rs). The right version of Rust installs itself on the first command.
+You need [rustup](https://rustup.rs) and a C compiler, which `xcode-select --install` brings to a Mac. The right version
+of Rust installs itself on the first command.
 
 ```sh
 cargo build

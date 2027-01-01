@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
 use anyhow::{Context, Result, bail};
-use powercrew_core::SERVICE;
 use powercrew_core::classify::{AGENTS, SHIMS};
+use powercrew_core::{COMMAND, SERVICE};
 
-use crate::text::plain;
+use crate::settings;
+use crate::text::{Lang, plain};
 
 /// The folder, `~/.powercrew` unless `POWERCREW_HOME` says otherwise.
 #[derive(Clone, Debug)]
@@ -20,7 +21,7 @@ const LONGEST_SOCKET: usize = 103;
 
 impl Home {
     pub fn find() -> Result<Home> {
-        let said = env::var_os("POWERCREW_HOME").filter(|value| !value.is_empty()).map(PathBuf::from);
+        let said = named_by("POWERCREW_HOME");
         // Whoever starts us may not know about the variable. An installed program knows where it is.
         let around = || env::current_exe().ok().as_deref().and_then(home_of_installed);
         let usual = user_home().map(|user| user.join(".powercrew"));
@@ -31,7 +32,10 @@ impl Home {
             (None, usual) => usual?,
         };
         if !folder.is_absolute() {
-            bail!("POWERCREW_HOME must be an absolute path");
+            bail!(Lang::choose(None).pick(
+                "POWERCREW_HOME has to be a whole path, starting with `/`",
+                "POWERCREW_HOME precisa ser um caminho completo, que começa com `/`",
+            ));
         }
         Ok(Home(folder))
     }
@@ -55,7 +59,11 @@ impl Home {
     pub fn socket(&self) -> Result<PathBuf> {
         let path = self.0.join("service.sock");
         if path.as_os_str().len() > LONGEST_SOCKET {
-            bail!("the path {} is too long for a socket; set POWERCREW_HOME to a shorter one", tilde(path.display()));
+            let path = tilde(path.display());
+            bail!(settings::language(self).pick(
+                format!("the path {path} is too long for a socket; set POWERCREW_HOME to a shorter one"),
+                format!("o caminho {path} é longo demais; ponha um mais curto em POWERCREW_HOME"),
+            ));
         }
         Ok(path)
     }
@@ -85,6 +93,11 @@ impl Home {
     /// Output and results of detached jobs.
     pub fn jobs(&self) -> PathBuf {
         self.0.join("jobs")
+    }
+
+    /// Empty files named after sessions of Claude Code, which the hook leaves for the commands that they start.
+    pub fn sessions(&self) -> PathBuf {
+        self.0.join("sessions")
     }
 
     /// `powercrew` itself, as a link to the version in use.
@@ -154,11 +167,12 @@ fn is_written_by_us(part: &str, name: &str) -> bool {
         ("", "service.sock" | "service.lock" | "service.log") => true,
         ("", "powercrew.db" | "powercrew.db-wal" | "powercrew.db-shm" | "powercrew.db-journal") => true,
         ("", "powercrew.damaged" | "powercrew.damaged-wal" | "powercrew.damaged-shm") => true,
-        ("", "bin" | "versions" | "shims" | "jobs" | "backups" | "update") => true,
+        ("", "bin" | "versions" | "shims" | "jobs" | "sessions" | "backups" | "update") => true,
         ("bin", "powercrew" | ".powercrew.new") => true,
         // Those with a dot are of an installation that was cut short.
         ("versions", name) => name.starts_with(|c: char| c.is_ascii_digit()) || name.starts_with(".new."),
-        ("shims", name) => SHIMS.contains(&name) || AGENTS.contains(&name),
+        ("shims", name) => name == COMMAND || SHIMS.contains(&name) || AGENTS.contains(&name),
+        ("sessions", name) => name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '-'),
         ("jobs", name) => name.starts_with("job-"),
         // The digest of a path and the name of the file.
         ("backups", name) => name.get(12..13) == Some("-"),
@@ -186,8 +200,18 @@ pub fn name_of(path: &Path) -> String {
     plain(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
+/// The folder that a variable names.
+pub fn named_by(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
 pub fn user_home() -> Result<PathBuf> {
-    env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from).context("HOME is not set")
+    named_by("HOME").context("HOME is not set")
+}
+
+/// The settings folder of Claude Code.
+pub fn claude_folder() -> Result<PathBuf> {
+    named_by("CLAUDE_CONFIG_DIR").map_or_else(|| Ok(user_home()?.join(".claude")), Ok)
 }
 
 /// The text with `~` for the user's folder, whose name is often the name of a person.
@@ -219,11 +243,14 @@ pub fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     let mut temporary = path.clone().into_os_string();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, content)?;
-    if let Ok(old) = fs::metadata(&path) {
-        fs::set_permissions(&temporary, old.permissions())?;
-    }
-    fs::rename(&temporary, &path).inspect_err(|_| {
+    let replace = || {
+        fs::write(&temporary, content)?;
+        if let Ok(old) = fs::metadata(&path) {
+            fs::set_permissions(&temporary, old.permissions())?;
+        }
+        fs::rename(&temporary, &path)
+    };
+    replace().inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
     })
 }

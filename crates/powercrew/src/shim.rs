@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, io};
@@ -39,13 +39,15 @@ pub fn main(name: &str, args: Vec<OsString>) -> Result<i32> {
     let words: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match classify::command(&settings.kinds_in(&folder), name, &words) {
-        Class::Light => Ok(become_program(&real, &args)),
+        Class::Light { kind: None } => Ok(become_program(&real, &args)),
         Class::Uses { project } => {
             run::tell_open_editor(&home, &folder, project);
             Ok(become_program(&real, &args))
         }
-        Class::Heavy { .. } => run::start(&home, &settings, lang, run::Ask::from_shim(real.into(), args)),
-        Class::Agent => gate::open(&home, lang, name, &real, &args, None),
+        Class::Light { .. } | Class::Heavy { .. } => {
+            run::start(&home, &settings, lang, run::Ask::from_shim(real.into(), args))
+        }
+        Class::Agent => gate::open(&home, lang, name, &real, &args),
     }
 }
 
@@ -54,14 +56,20 @@ fn not_found(lang: Lang, name: &str) -> i32 {
     127
 }
 
-/// The program behind a name: the one written down when the shim was made, or the first in `PATH` that is not us.
+/// The program behind a name.
 pub fn real_program(home: &Home, name: &str) -> Option<PathBuf> {
-    let noted: Option<BTreeMap<String, PathBuf>> =
-        fs::read_to_string(home.programs()).ok().and_then(|text| toml::from_str(&text).ok());
-    noted
-        .and_then(|mut programs| programs.remove(name))
-        .filter(|path| is_program(path) && !is_us(path))
-        .or_else(|| in_path(home, name, &env::var_os("PATH")?))
+    find(home, name, &env::var_os("PATH").unwrap_or_default())
+}
+
+/// The first in `PATH` that is not us, because a project can put its own version of a tool there. What was written down
+/// when the shim was made is for programs that were started without the `PATH` of a shell.
+fn find(home: &Home, name: &str, path: &OsStr) -> Option<PathBuf> {
+    let noted = || {
+        let text = fs::read_to_string(home.programs()).ok()?;
+        let mut programs: BTreeMap<String, PathBuf> = toml::from_str(&text).ok()?;
+        programs.remove(name).filter(|path| is_program(path) && !is_us(path))
+    };
+    in_path(home, name, path).or_else(noted)
 }
 
 pub fn in_path(home: &Home, name: &str, path: &OsStr) -> Option<PathBuf> {
@@ -89,20 +97,6 @@ pub fn become_program(program: &Path, args: &[OsString]) -> i32 {
     let error = Command::new(program).args(args).exec();
     text::say(format!("{}: {error}", name_of(program)));
     exit_code(&error)
-}
-
-/// Lets the program run by itself. With `stay`, this process waits for the end, because it has to write it down.
-pub fn hand_over(program: &Path, args: &[OsString], stay: bool) -> i32 {
-    if !stay {
-        return become_program(program, args);
-    }
-    match Command::new(program).args(args).status() {
-        Ok(status) => status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-        Err(error) => {
-            text::say(format!("{}: {error}", name_of(program)));
-            exit_code(&error)
-        }
-    }
 }
 
 pub fn exit_code(error: &io::Error) -> i32 {
@@ -137,14 +131,18 @@ mod tests {
     }
 
     #[test]
-    fn the_path_written_down_wins_while_it_exists() {
+    fn what_path_says_now_wins_over_what_was_written_down() {
         let place = tempfile::tempdir().unwrap();
         let home = Home::at(place.path());
-        let real = place.path().join("real/dotnet");
-        program(&real);
-        fs::write(home.programs(), format!("dotnet = {real:?}\n")).unwrap();
-        assert_eq!(real_program(&home, "dotnet"), Some(real.clone()));
-        fs::remove_file(&real).unwrap();
-        assert_ne!(real_program(&home, "dotnet"), Some(real));
+        let (noted, project) = (place.path().join("global/dotnet"), place.path().join("project/dotnet"));
+        program(&noted);
+        program(&project);
+        fs::write(home.programs(), format!("dotnet = {noted:?}\n")).unwrap();
+        let path = env::join_paths([place.path().join("nothing"), place.path().join("project")]).unwrap();
+        assert_eq!(find(&home, "dotnet", &path), Some(project.clone()));
+        fs::remove_file(&project).unwrap();
+        assert_eq!(find(&home, "dotnet", &path), Some(noted.clone()));
+        fs::remove_file(&noted).unwrap();
+        assert_eq!(find(&home, "dotnet", &path), None);
     }
 }

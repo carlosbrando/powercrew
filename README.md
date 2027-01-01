@@ -26,7 +26,7 @@ fits, puts the rest in line, says why something waits, and slows down before mac
 
 ## Install
 
-macOS on Apple silicon. No `sudo`:
+macOS 15 or newer on Apple silicon. No `sudo`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/carlosbrando/powercrew/main/install.sh | sh
@@ -36,12 +36,12 @@ Everything lives in `~/.powercrew`. It starts by **only observing**: it holds no
 held.
 
 ```sh
-powercrew doctor             # what this computer can take, and what is missing
-powercrew selftest           # tries everything with tiny processes that pretend to be large
-powercrew watch --summary    # what happened in the last 24 hours
+~/.powercrew/bin/powercrew doctor             # what this computer can take, and what is missing
+~/.powercrew/bin/powercrew selftest           # tries everything with tiny processes that pretend to be large
+~/.powercrew/bin/powercrew watch --summary    # what happened in the last 24 hours
 ```
 
-If the terminal does not find `powercrew`, open a new one, or use `~/.powercrew/bin/powercrew`.
+Use this full path until you have run `connect shell`, below, and opened a new window. From then on `powercrew` is enough.
 
 ## Turn it on
 
@@ -52,11 +52,12 @@ One step at a time. Each has a way back.
 | Heavy work waits for its turn | `powercrew mode queue` | `powercrew mode observe` |
 | It may also pause and end its own jobs | `powercrew mode full` | `powercrew mode queue` |
 | Unity, Blender, Xcode, .NET, Cargo and Swift ask by themselves | `powercrew connect shell` | `powercrew disconnect shell` |
-| Claude Code sends heavy commands through it | `powercrew connect claude` | `powercrew disconnect claude` |
+| Heavy commands of Claude Code wait in the background | `powercrew connect claude` | `powercrew disconnect claude` |
 | `claude` and `codex` do not open when memory is short | `powercrew connect agents` | `powercrew disconnect agents` |
 
-Turn on `connect shell` together with `connect claude`. The hook stays silent when one of your own Claude Code permission
-rules speaks of a heavy command, so that the rule keeps working. The shell then takes care of that command.
+`connect shell` covers zsh, bash and fish, and makes `powercrew` itself findable there. `connect claude` turns it on too,
+because that is where the commands wait. The text of your commands does not change, so your permission rules and your
+aliases keep working. Close and reopen your terminals and agents after either of them.
 
 `powercrew off` lets everything go at once, and `powercrew uninstall` puts the computer back as it was.
 
@@ -72,7 +73,7 @@ powercrew ps                                        # what runs, what waits and 
 | Exit code | Meaning |
 |---|---|
 | the command's own | it ran |
-| 75 | not now: it did not run, or was ended to free memory; try again later. From `wait --for`: it is still running |
+| 75 | not now: it did not run, or was ended to free memory; try again later. From `wait --for`: it is not over yet |
 | 69 | it will never fit on this computer |
 | 130 | somebody ended it, with Ctrl-C or `powercrew stop`; do not repeat it without asking |
 
@@ -86,7 +87,7 @@ language = "pt"           # en or pt; the system decides without it
 keep_awake = true         # no sleep while plugged in
 
 [limits]
-slack = "6GB"             # memory that is never promised
+slack = "12GB"            # memory that is never promised; 20% of the RAM without it
 disk_floor = "20GB"       # disk that is always left free
 agents = 6                # the most agents open at once
 capacity = { unity = 3 }  # how many there are of each thing

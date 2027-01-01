@@ -171,6 +171,15 @@ pub fn is_hot() -> Option<bool> {
     (failed == 0).then_some(level >= 3)
 }
 
+/// For a key, the system names the program that shows the terminal, because that one wrote the key into it. It lives in
+/// another session than what runs in the terminal. A `kill` that is over already has no session any more.
+pub fn is_from_keyboard(sender: i32) -> bool {
+    // SAFETY: plain questions about a process.
+    let (theirs, ours) = unsafe { (libc::getsid(sender), libc::getsid(0)) };
+    let is_gone = theirs == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    sender == 0 || !is_gone && theirs != ours
+}
+
 pub fn on_power() -> Option<bool> {
     let output = Command::new("/usr/bin/pmset").args(["-g", "batt"]).stdin(Stdio::null()).output().ok()?;
     let said = String::from_utf8_lossy(&output.stdout);

@@ -94,18 +94,8 @@ impl Uninstaller<'_> {
     /// Saying that Powercrew was removed while its service goes on in another folder would be a lie.
     fn refuse_another_service(&self) -> Result<()> {
         let Some(other) = &self.other_home else { return Ok(()) };
-        let program = tilde(other.join("bin").join(COMMAND).display());
-        let file = tilde(paths::launch_agent()?.display());
-        bail!(self.lang.pick(
-            format!(
-                "Nothing was removed, because the service that is installed belongs to another folder. Remove that one \
-                 first: `{program} uninstall`. If it is not there any more, delete {file}."
-            ),
-            format!(
-                "Nada foi removido, porque o serviço instalado é de outra pasta. Remova aquela primeiro: \
-                 `{program} uninstall`. Se ela não existe mais, apague {file}."
-            ),
-        ))
+        let refused = self.lang.pick("Nothing was removed", "Nada foi removido");
+        bail!(launchd::belongs_to_another(self.lang, refused, other, &paths::launch_agent()?))
     }
 
     /// `POWERCREW_HOME` can point anywhere, and what is removed does not come back.
@@ -216,7 +206,8 @@ impl Uninstaller<'_> {
 
     fn disconnect_all(&self) -> bool {
         let mut all = true;
-        for (what, name) in [(What::Shell, "shell"), (What::Agents, "agents"), (What::Claude, "claude")] {
+        // Claude Code goes first, because its hook needs the shell part.
+        for (what, name) in [(What::Claude, "claude"), (What::Shell, "shell"), (What::Agents, "agents")] {
             let result = (self.disconnect)(what).and_then(|code| match code {
                 0 => Ok(()),
                 code => bail!(self.lang.pick(format!("it ended with {code}"), format!("terminou com {code}"))),
@@ -383,7 +374,7 @@ mod tests {
         let user = User::new();
         symlink(user.home.bin().join(COMMAND), user.link()).unwrap();
         assert_eq!(user.simply(true, None).unwrap(), 0);
-        assert_eq!(*user.done.borrow(), ["Shell", "Agents", "Claude", "service"]);
+        assert_eq!(*user.done.borrow(), ["Claude", "Shell", "Agents", "service"]);
         assert!(!user.home.folder().exists());
         assert!(user.link().symlink_metadata().is_err());
         assert!(user.place.path().join(".local/bin").exists());
@@ -410,7 +401,7 @@ mod tests {
         symlink(user.home.bin().join(COMMAND), user.link()).unwrap();
         let fails = |what| if what == What::Shell { bail!("no") } else { Ok(i32::from(what == What::Agents)) };
         assert_eq!(user.uninstall(true, None, &fails, &|| Ok(())).unwrap(), 1);
-        assert_eq!(*user.done.borrow(), ["Shell", "Agents", "Claude", "service"], "it goes on past failures");
+        assert_eq!(*user.done.borrow(), ["Claude", "Shell", "Agents", "service"], "it goes on past failures");
         assert!(user.home.bin().join(COMMAND).exists() && user.link().exists());
         assert_eq!(Settings::load(&user.home).unwrap().mode, Mode::Off, "what is left holds nothing");
         assert_eq!(user.uninstall(true, None, &|_| Ok(0), &|| bail!("no")).unwrap(), 1);

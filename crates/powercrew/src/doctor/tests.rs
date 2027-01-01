@@ -60,7 +60,11 @@ impl Lab {
             },
             place,
         };
-        lab.program("system/zsh", "exec /bin/bash \"$@\"");
+        // Like the real one, it reads `.zshrc` only when it is interactive.
+        lab.program(
+            "system/zsh",
+            "[ $1 = -ilc ] && set -- -ilc \"[ ! -f ~/.zshrc ] || . ~/.zshrc; $2\"; exec /bin/bash \"$@\"",
+        );
         lab
     }
 
@@ -125,6 +129,7 @@ impl Lab {
         let shims = self.home.shims();
         std::fs::create_dir_all(&shims).unwrap();
         self.program("powercrew", "exit 1");
+        symlink(self.at("powercrew"), shims.join("powercrew")).unwrap();
         let mut programs = String::new();
         for name in names {
             symlink(self.at("powercrew"), shims.join(name)).unwrap();
@@ -186,7 +191,7 @@ fn picture(demand: u64) -> Picture {
         limits: Limits::for_machine(48 * GB, 1000 * GB),
         background: demand,
         committed: 0,
-        free: 0,
+        free: (48 * GB - 48 * GB / 5).saturating_sub(demand),
         on_power: Some(true),
         jobs: vec![],
         outside: vec![],
@@ -333,6 +338,94 @@ fn a_shell_that_does_not_open_is_said_once() {
 }
 
 #[test]
+fn what_only_an_interactive_shell_reads_counts() {
+    let lab = Lab::complete();
+    lab.program("usual/unity", "echo 1.4.0");
+    std::fs::remove_file(lab.at("tools/unity")).unwrap();
+    let zshrc =
+        |folder: &str| lab.file("Users/zyx42/.zshrc", &format!("export PATH=\"{}:$PATH\"\n", lab.at(folder).display()));
+    zshrc("usual");
+    assert_eq!(tools::unity(&lab.exam(Lang::En)).unwrap().state, State::Ok, "every new window finds it");
+
+    lab.connect(&["cargo"]);
+    assert_eq!(shims::shell(&lab.exam(Lang::En)).unwrap().state, State::Ok);
+    // An installer writes its line after ours.
+    zshrc("tools");
+    let check = shims::shell(&lab.exam(Lang::En)).unwrap();
+    assert!(check.state == State::Attention && check.said.contains("finds another `cargo` first"), "{check:?}");
+    lab.file("Users/zyx42/.zshrc", "exit 3\n");
+    assert_eq!(shims::shell(&lab.exam(Lang::En)).unwrap().state, State::Ok, "the rest of the shell still answers");
+}
+
+#[test]
+fn an_alias_counts_for_where_it_leads() {
+    let lab = Lab::complete();
+    lab.connect(&["claude"]);
+    let with = |alias: &str| {
+        lab.file("Users/zyx42/.zshrc", &format!("alias claude='{alias}'\n"));
+        shims::shell(&lab.exam(Lang::En)).unwrap()
+    };
+    assert_eq!(with("claude --continue").state, State::Ok);
+    let elsewhere = with("~/.claude/local/claude");
+    assert_eq!(elsewhere.state, State::Attention);
+    // Connecting again would change nothing.
+    assert_eq!(
+        elsewhere.fix.unwrap(),
+        "Take the line that starts with `alias claude=` out of `~/.zshrc`, and open a new Terminal window."
+    );
+}
+
+/// Claude Code may send its commands through us without any link, and has a line of its own.
+#[test]
+fn without_links_only_the_terminal_is_said_to_be_left_out() {
+    let lab = Lab::new();
+    let said = |lang| shims::connected(&lab.exam(lang)).unwrap().said;
+    assert!(said(Lang::En).starts_with("In the Terminal, none yet"));
+    assert!(said(Lang::Pt).starts_with("No Terminal, nenhum ainda"));
+}
+
+#[test]
+fn a_bash_that_finds_nothing_is_not_said_to_find_another() {
+    let lab = Lab::complete();
+    lab.connect(&["unity", "cargo"]);
+    lab.file("Users/zyx42/.zshrc", &std::fs::read_to_string(lab.places.user.join(".bash_profile")).unwrap());
+    std::fs::write(lab.places.user.join(".bash_profile"), format!("PATH={}\n", lab.at("base").display())).unwrap();
+    let exam = lab.exam(Lang::Pt);
+    assert_eq!(shims::shell(&exam).unwrap().state, State::Ok);
+    let bash = shims::bash(&exam).unwrap();
+    assert_eq!(bash.said, "Um `bash` novo não encontra `unity` e `cargo`.");
+    assert!(bash.fix.unwrap().contains("`powercrew connect shell`"));
+}
+
+#[test]
+fn a_shell_that_is_not_covered_is_said_once_and_without_an_advice() {
+    let mut lab = Lab::complete();
+    lab.places.shell = lab.at("system/nu");
+    lab.program("system/nu", "exit 1");
+    for connected in [false, true] {
+        if connected {
+            lab.connect(&["cargo"]);
+        }
+        let report = examine(&lab);
+        let about: Vec<&Check> = report.checks.iter().filter(|check| check.said.contains("`nu`")).collect();
+        assert_eq!(about.iter().map(|check| check.id).collect::<Vec<_>>(), ["shims.shell"], "{about:?}");
+        assert_eq!((about[0].state, &about[0].fix), (State::NotChecked, &None));
+        assert_eq!(find(&report, "tools.cargo").state, State::Ok, "the tools are asked to the shell of the scripts");
+    }
+}
+
+#[test]
+fn a_terminal_that_does_not_know_our_name_gets_the_full_path() {
+    let lab = Lab::complete();
+    lab.program("Users/zyx42/.powercrew/bin/powercrew", "exit 1");
+    let check = service::command(&lab.exam(Lang::Pt)).unwrap();
+    assert_eq!(check.state, State::Attention);
+    assert!(check.fix.unwrap().contains("`~/.powercrew/bin/powercrew`"));
+    lab.connect(&["cargo"]);
+    assert_eq!(service::command(&lab.exam(Lang::Pt)), None);
+}
+
+#[test]
 fn a_tool_outside_the_path_is_not_there_for_agents() {
     let lab = Lab::new();
     lab.program("usual/unity", "echo 1.4.0");
@@ -423,7 +516,77 @@ fn another_version_and_another_mode_are_noticed() {
     assert!(version.said.contains("0.0.9") && version.fix.unwrap().contains("service stop"));
     let mode = service::mode(&exam).unwrap();
     assert_eq!(mode.state, State::Attention);
-    assert_eq!(mode.fix.unwrap(), "Choose one again: `powercrew mode queue`.");
+    assert_eq!(mode.fix.unwrap(), "Choose the one you want: `powercrew mode observe` or `powercrew mode queue`.");
+}
+
+/// What a Mac says with the service in this mode.
+fn in_mode(lab: &Lab, mode: Mode) -> Exam<'_> {
+    let exam = lab.exam(Lang::En);
+    assert!(exam.picture.set(Ok(Picture { mode, ..picture(20 * GB) })).is_ok());
+    exam
+}
+
+#[test]
+fn the_figures_of_the_room_add_up_even_when_there_is_none() {
+    let lab = Lab::new();
+    let said = |demand, free| {
+        let exam = lab.exam(Lang::En);
+        assert!(exam.picture.set(Ok(Picture { free, ..picture(demand) })).is_ok());
+        fits::room(&exam).unwrap().said
+    };
+    assert!(said(28 * GB, 10 * GB + 2 * GB / 5).ends_with("9.6 GB always stay free. 10.4 GB are left for heavy work."));
+    assert!(said(28 * GB, 2 * GB).ends_with("With the work that is running, 2.0 GB are free now."));
+    assert!(said(44 * GB, 0).ends_with("9.6 GB should stay free. Nothing is left for heavy work."));
+}
+
+#[test]
+fn a_mistake_in_the_settings_is_no_reason_to_turn_the_protection_off() {
+    let mut lab = Lab::new();
+    std::fs::write(lab.home.settings(), "mode = \"full\"\ndisk_flor = 1\n").unwrap();
+    lab.settings = Settings::starting(&lab.home);
+    let exam = in_mode(&lab, Mode::Full);
+    let mode = service::mode(&exam).unwrap();
+    assert_eq!(mode.state, State::Ok);
+    assert!(mode.said.starts_with("Mode `full`: "));
+    let file = service::settings_file(&exam).unwrap();
+    assert_eq!(file.state, State::Problem);
+    assert!(file.said.contains("A service that is running keeps what it had"), "{}", file.said);
+    // Without the file, or after a restart, the service would only observe.
+    assert!(!file.fix.unwrap().contains("rename"));
+    // Each of these starts the service again.
+    assert!(service::installed(&exam).unwrap().fix.unwrap().starts_with("First correct the settings file"));
+    std::fs::create_dir_all(lab.places.launch_agent.parent().unwrap()).unwrap();
+    std::fs::write(&lab.places.launch_agent, "").unwrap();
+    for trouble in [Trouble::Slow, Trouble::Away] {
+        let exam = lab.exam(Lang::En);
+        assert!(exam.picture.set(Err(trouble)).is_ok());
+        assert!(service::running(&exam).unwrap().fix.unwrap().starts_with("First correct the settings file"));
+    }
+}
+
+#[test]
+fn every_line_follows_the_mode_of_the_service() {
+    let lab = Lab::new();
+    let full_disk = Disk { free: 10 * GB, total: 1000 * GB };
+    let all = |mode| {
+        let mut exam = in_mode(&lab, mode);
+        exam.picture.get_mut().unwrap().as_mut().unwrap().color = Color::Yellow;
+        exam.machine = OnceLock::from(Machine { disk: Some(full_disk), hot: Some(true), ..exam.machine().clone() });
+        [computer::disk(&exam), computer::color(&exam), computer::heat(&exam), restarts::awake(&exam)]
+            .map(Option::unwrap)
+    };
+    for mode in [Mode::Queue, Mode::Full] {
+        let [disk, color, heat, awake] = all(mode);
+        assert_eq!((disk.state, awake.state), (State::Problem, State::Ok));
+        assert!(disk.said.contains("does not start") && color.said.contains("waits") && heat.said.contains("waits"));
+    }
+    for mode in [Mode::Off, Mode::Observe] {
+        let [disk, color, heat, awake] = all(mode);
+        assert_eq!(disk.state, State::Attention);
+        assert!(disk.said.contains("In the modes `queue` and `full`, heavy work would not start"), "{}", disk.said);
+        assert!(!color.said.contains("waits") && !heat.said.contains("waits"), "{} {}", color.said, heat.said);
+        assert_eq!(awake.state, if mode == Mode::Off { State::Attention } else { State::Ok });
+    }
 }
 
 #[test]
@@ -451,7 +614,7 @@ fn a_mistake_in_the_settings_is_named_without_quoting_the_file() {
     std::fs::write(lab.home.settings(), "Secret Game = [").unwrap();
     let check = service::settings_file(&lab.exam(Lang::En)).unwrap();
     assert_eq!(check.state, State::Problem);
-    assert_eq!(check.fix.unwrap(), "Correct `~/.powercrew/config.toml`, or rename it to start again without it.");
+    assert!(check.fix.unwrap().starts_with("Correct `~/.powercrew/config.toml`."));
 }
 
 #[test]
@@ -468,7 +631,7 @@ fn a_computer_in_trouble_says_what_to_do() {
     assert_eq!(computer::color(&exam).unwrap().state, State::Attention);
     assert!(computer::color(&exam).unwrap().said.contains("laranja"), "one look is not enough to call it red");
     let disk = computer::disk(&exam).unwrap();
-    assert_eq!(disk.state, State::Problem);
+    assert_eq!(disk.state, State::Attention, "nobody holds anything without the service");
     assert!(disk.fix.unwrap().contains("pelo menos 10,0 GB"));
     assert_eq!(computer::heat(&exam).unwrap().state, State::Attention);
     assert_eq!(computer::power(&exam).unwrap().state, State::Attention);

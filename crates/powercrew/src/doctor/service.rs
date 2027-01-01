@@ -6,18 +6,53 @@ use powercrew_core::pressure::Reading;
 use powercrew_core::units::show_time;
 use powercrew_host::Memory;
 
-use super::{Check, Exam, Group};
+use super::{Check, Exam, Group, outside};
 use crate::client::{self, Trouble};
 use crate::settings::Settings;
 use crate::text::{Lang, size};
 
 const GROUP: Group = Group::Service;
 
-fn restart(lang: Lang) -> &'static str {
-    lang.pick(
+/// An advice that starts the service. With a mistake in the file it would come back with the starting settings, which
+/// hold nothing.
+fn start_again(exam: &Exam, advice: &str) -> String {
+    let first = exam.lang.pick(
+        "First correct the settings file, or the service comes back only observing.",
+        "Primeiro corrija o arquivo de configuração, senão o serviço volta só observando.",
+    );
+    if exam.settings.broken { format!("{first} {advice}") } else { advice.to_owned() }
+}
+
+fn restart(exam: &Exam) -> String {
+    let advice = exam.lang.pick(
         "Restart it: `powercrew service stop`, then `powercrew service start`.",
         "Reinicie: `powercrew service stop` e depois `powercrew service start`.",
-    )
+    );
+    start_again(exam, advice)
+}
+
+/// Every advice here starts with our name, so it has to be one that the Terminal knows.
+pub fn command(exam: &Exam) -> Option<Check> {
+    let lang = exam.lang;
+    let program = exam.home.bin().join(COMMAND);
+    if !outside::is_program(&program) || outside::find(COMMAND, &exam.login()?.path).is_some() {
+        return None;
+    }
+    let program = exam.show(&program);
+    let said = lang.pick(
+        "A new Terminal window does not find `powercrew` by this short name.",
+        "Uma janela nova do Terminal não encontra o `powercrew` por esse nome curto.",
+    );
+    let fix = match lang {
+        Lang::En => format!(
+            "Write `{program}` in its place. To have the short name, run `{program} connect shell` and open a new window."
+        ),
+        Lang::Pt => format!(
+            "Escreva `{program}` no lugar dele. Para ter o nome curto, rode `{program} connect shell` e abra uma janela \
+             nova."
+        ),
+    };
+    Some(Check::attention(GROUP, "service.command", said, fix))
 }
 
 pub fn installed(exam: &Exam) -> Option<Check> {
@@ -26,7 +61,7 @@ pub fn installed(exam: &Exam) -> Option<Check> {
         let said = lang.pick("The Mac starts the service at every login.", "O Mac liga o serviço a cada login.");
         return Some(Check::ok(GROUP, id, said));
     }
-    let fix = lang.pick("Run `powercrew service install`.", "Rode `powercrew service install`.");
+    let fix = start_again(exam, lang.pick("Run `powercrew service install`.", "Rode `powercrew service install`."));
     Some(if exam.picture().is_ok() {
         let said = lang.pick(
             "The service is running, but it will not come back by itself after a restart.",
@@ -74,7 +109,7 @@ pub fn running(exam: &Exam) -> Option<Check> {
                     format!("Rode `powercrew service start`. Se parar de novo, o motivo está no fim de `{log}`.")
                 }
             };
-            Check::problem(GROUP, id, said, fix)
+            Check::problem(GROUP, id, said, start_again(exam, &fix))
         }
         Err(Trouble::Fenced) => Check::attention(
             GROUP,
@@ -102,7 +137,7 @@ pub fn running(exam: &Exam) -> Option<Check> {
             GROUP,
             id,
             lang.pick("The service is running and does not answer.", "O serviço está rodando e não responde."),
-            restart(lang),
+            restart(exam),
         ),
         // The message is left out: it can repeat what the service was doing.
         Err(Trouble::Failed(_)) => Check::problem(
@@ -112,7 +147,7 @@ pub fn running(exam: &Exam) -> Option<Check> {
                 "The service answered something that this version does not understand.",
                 "O serviço respondeu algo que esta versão não entende.",
             ),
-            restart(lang),
+            restart(exam),
         ),
     })
 }
@@ -128,27 +163,28 @@ pub fn same_version(exam: &Exam) -> Option<Check> {
         };
         return Some(Check::ok(GROUP, id, said));
     }
-    let theirs = super::outside::plain(&picture.version).unwrap_or("?");
+    let theirs = outside::plain(&picture.version).unwrap_or("?");
     let said = match lang {
         Lang::En => format!("The command is version {mine} and the service is {theirs}."),
         Lang::Pt => format!("O comando é da versão {mine} e o serviço é da {theirs}."),
     };
-    Some(Check::attention(GROUP, id, said, restart(lang)))
+    Some(Check::attention(GROUP, id, said, restart(exam)))
 }
 
 pub fn mode(exam: &Exam) -> Option<Check> {
     let (lang, id) = (exam.lang, "service.mode");
-    let mode = exam.picture().as_ref().ok()?.mode;
+    let mode = exam.mode()?;
     let wanted = exam.settings.mode;
-    if mode != wanted {
+    // With a mistake in the file nobody knows what it says.
+    if mode != wanted && !exam.settings.broken {
         let (mode, wanted) = (mode.name(), wanted.name());
         let said = match lang {
             Lang::En => format!("The settings say mode `{wanted}`, but the service is in mode `{mode}`."),
             Lang::Pt => format!("A configuração diz modo `{wanted}`, mas o serviço está no modo `{mode}`."),
         };
         let fix = match lang {
-            Lang::En => format!("Choose one again: `powercrew mode {wanted}`."),
-            Lang::Pt => format!("Escolha de novo: `powercrew mode {wanted}`."),
+            Lang::En => format!("Choose the one you want: `powercrew mode {mode}` or `powercrew mode {wanted}`."),
+            Lang::Pt => format!("Escolha o que você quer: `powercrew mode {mode}` ou `powercrew mode {wanted}`."),
         };
         return Some(Check::attention(GROUP, id, said, fix));
     }
@@ -160,7 +196,11 @@ pub fn mode(exam: &Exam) -> Option<Check> {
                 "Mode `off`: everything runs as if Powercrew were not there.",
                 "Modo `off`: tudo roda como se o Powercrew não existisse.",
             ),
-            lang.pick("To have it watch again: `powercrew mode observe`.", "Para voltar: `powercrew mode observe`."),
+            lang.pick(
+                "For heavy work to wait its turn again: `powercrew mode queue`. To only watch: `powercrew mode observe`.",
+                "Para o trabalho pesado esperar a vez de novo: `powercrew mode queue`. Para só observar: \
+                 `powercrew mode observe`.",
+            ),
         ),
         Mode::Observe => Check::ok(
             GROUP,
@@ -195,14 +235,16 @@ pub fn settings_file(exam: &Exam) -> Option<Check> {
     if Settings::load(exam.home).is_ok() {
         return Some(Check::ok(GROUP, id, lang.pick("The settings are valid.", "A configuração está correta.")));
     }
-    let file = exam.show(&exam.home.settings());
     let said = lang.pick(
-        "The settings file has a mistake, so the starting settings are in use.",
-        "O arquivo de configuração tem um erro, então valem os ajustes iniciais.",
+        "The settings file has a mistake. A service that is running keeps what it had, and one that starts now only \
+         observes.",
+        "O arquivo de configuração tem um erro. O serviço que já está rodando continua com o que tinha, e um que \
+         ligar agora só observa.",
     );
+    let file = exam.show(&exam.home.settings());
     let fix = match lang {
-        Lang::En => format!("Correct `{file}`, or rename it to start again without it."),
-        Lang::Pt => format!("Corrija `{file}`, ou mude o nome dele para começar de novo sem ele."),
+        Lang::En => format!("Correct `{file}`. The warning before this answer says in which line, and what to write."),
+        Lang::Pt => format!("Corrija `{file}`. O aviso antes desta resposta diz em que linha, e o que escrever."),
     };
     Some(Check::problem(GROUP, id, said, fix))
 }
@@ -217,7 +259,7 @@ pub fn readings(exam: &Exam) -> Option<Check> {
         })
     };
     let moves = is_possible(first) && moves();
-    Some(judge(exam.lang, first, moves, exam.machine().memory.as_ref()))
+    Some(judge(exam, first, moves, exam.machine().memory.as_ref()))
 }
 
 /// Whether a computer could be like this at all.
@@ -225,14 +267,14 @@ fn is_possible(reading: &Reading) -> bool {
     reading.ram > 0 && reading.demand > 0 && (1..=100).contains(&reading.level) && reading.disk_total > 0
 }
 
-fn judge(lang: Lang, reading: &Reading, moves: bool, measured: Option<&Memory>) -> Check {
-    let id = "service.readings";
+fn judge(exam: &Exam, reading: &Reading, moves: bool, measured: Option<&Memory>) -> Check {
+    let (lang, id) = (exam.lang, "service.readings");
     if !is_possible(reading) || measured.is_some_and(|measured| measured.ram != reading.ram) {
         let said = lang.pick(
             "The service cannot read the memory of this computer.",
             "O serviço não consegue ler a memória deste computador.",
         );
-        return Check::problem(GROUP, id, said, restart(lang));
+        return Check::problem(GROUP, id, said, restart(exam));
     }
     // Memory in use changes from one second to the next, even on a computer at rest.
     if !moves {
@@ -240,7 +282,7 @@ fn judge(lang: Lang, reading: &Reading, moves: bool, measured: Option<&Memory>) 
             "The numbers of the service have stopped: they are always the same.",
             "Os números do serviço pararam: são sempre os mesmos.",
         );
-        return Check::problem(GROUP, id, said, restart(lang));
+        return Check::problem(GROUP, id, said, restart(exam));
     }
     if let Some(measured) = measured
         && measured.demand.abs_diff(reading.demand) > reading.ram / 8
@@ -250,12 +292,11 @@ fn judge(lang: Lang, reading: &Reading, moves: bool, measured: Option<&Memory>) 
             Lang::En => format!("The service counts {theirs} of memory in use, and this check counts {mine}."),
             Lang::Pt => format!("O serviço conta {theirs} de memória em uso, e esta verificação conta {mine}."),
         };
-        let fix = lang.pick(
-            "Run `powercrew doctor` again. If they still differ, restart the service: `powercrew service stop`, \
-             then `powercrew service start`.",
-            "Rode `powercrew doctor` de novo. Se continuarem diferentes, reinicie o serviço: \
-             `powercrew service stop` e depois `powercrew service start`.",
+        let again = lang.pick(
+            "Run `powercrew doctor` again. Do they still differ?",
+            "Rode `powercrew doctor` de novo. Continuam diferentes?",
         );
+        let fix = format!("{again} {}", restart(exam));
         return Check::attention(GROUP, id, said, fix);
     }
     let said = lang.pick(

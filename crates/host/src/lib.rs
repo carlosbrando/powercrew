@@ -192,40 +192,64 @@ pub fn signal(pid: i32, start: u64, signal: i32) -> io::Result<bool> {
     if error.raw_os_error() == Some(libc::ESRCH) { Ok(false) } else { Err(error) }
 }
 
-/// How often the family is looked at again while it is being signalled. A program that starts others without pause
-/// is stopped faster than it can multiply, because its starters stop first.
+/// Everything under `root`, everything in the group `group` and the exact processes in `known`, with what they started.
+/// Never ourselves.
+fn relatives(tree: &Tree, root: (i32, u64), group: Option<i32>, known: &[(i32, u64)]) -> HashMap<i32, Process> {
+    let tops = std::iter::once(&root).chain(known);
+    let tops = tops.filter(|(pid, start)| tree.get(*pid).is_some_and(|process| process.start == *start));
+    let mut members: HashMap<i32, Process> =
+        tops.flat_map(|(pid, _)| tree.family(*pid)).map(|process| (process.pid, process)).collect();
+    if let Some(group) = group {
+        members.extend(tree.iter().filter(|process| process.group == group).map(|process| (process.pid, *process)));
+    }
+    members.remove(&(std::process::id() as i32));
+    members
+}
+
+/// How often the family is looked at again while it is being stopped or killed. A program that starts others without
+/// pause is stopped faster than it can multiply, because its starters stop first.
 const ROUNDS: usize = 20;
 
 /// Sends a signal to a whole family: everything under `root`, everything in the group `group` and the exact
-/// processes in `known`. Looks again until nobody new shows up. Returns those it reached.
+/// processes in `known`. Returns those it reached. To ask a family to stop, see [`whom_to_ask`].
 pub fn signal_family(root: (i32, u64), group: Option<i32>, known: &[(i32, u64)], sign: i32) -> Vec<(i32, u64)> {
-    let me = std::process::id() as i32;
+    let rounds = if matches!(sign, libc::SIGSTOP | libc::SIGKILL) { ROUNDS } else { 1 };
+    let mut known = known.to_vec();
     let mut reached: HashSet<(i32, u64)> = HashSet::new();
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         let Ok(tree) = Tree::read() else { break };
-        let mut members: Vec<Process> = Vec::new();
-        for &(pid, start) in std::iter::once(&root).chain(known).chain(&reached.iter().copied().collect::<Vec<_>>()) {
-            if tree.get(pid).is_some_and(|process| process.start == start) {
-                members.extend(tree.family(pid));
-            }
-        }
-        if let Some(group) = group {
-            members.extend(tree.iter().filter(|process| process.group == group));
-        }
-        let mut news = false;
-        for process in members {
+        let before = reached.len();
+        for process in relatives(&tree, root, group, &known).values() {
             let id = (process.pid, process.start);
-            if process.pid != me && !reached.contains(&id) && signal(process.pid, process.start, sign).unwrap_or(false)
-            {
+            if !reached.contains(&id) && signal(process.pid, process.start, sign).unwrap_or(false) {
                 reached.insert(id);
-                news = true;
             }
         }
-        if !news {
+        if reached.len() == before {
             break;
         }
+        known.extend(&reached);
     }
     reached.into_iter().collect()
+}
+
+/// Who of a family has to hear that it should stop. It is one look, because whoever is started after the request may be
+/// putting the work away. What is below another process of this same program is left out: that one passes the request
+/// on, and many programs that are asked twice leave without saving.
+pub fn whom_to_ask(root: (i32, u64), group: Option<i32>, known: &[(i32, u64)]) -> Vec<(i32, u64)> {
+    let Ok(tree) = Tree::read() else { return vec![root] };
+    let family = relatives(&tree, root, group, known);
+    let program = |pid: i32| executable(pid).and_then(|path| path.file_name().map(ToOwned::to_owned));
+    let ours = program(std::process::id() as i32);
+    let watchers: HashSet<i32> = family.keys().copied().filter(|pid| ours.is_some() && program(*pid) == ours).collect();
+    let is_watched = |pid: i32| tree.ancestors(pid).any(|above| watchers.contains(&above.pid));
+    family.values().filter(|process| !is_watched(process.pid)).map(|process| (process.pid, process.start)).collect()
+}
+
+/// Whether somebody pressed a key in the terminal, such as Ctrl-C, and not a program called `kill`. `sender` is the
+/// process that the system names together with the signal.
+pub fn is_from_keyboard(sender: i32) -> bool {
+    os::is_from_keyboard(sender)
 }
 
 #[cfg(test)]
@@ -343,6 +367,33 @@ mod tests {
         assert!(alive((child.pid, child.start)), "it outlives its parent");
         signal_family(root, None, &[(child.pid, child.start)], libc::SIGKILL);
         eventually("it is gone", || !alive((child.pid, child.start)));
+    }
+
+    #[test]
+    fn what_puts_the_work_away_is_not_asked_to_stop() {
+        let place = std::env::temp_dir().join(format!("powercrew-host-{}", std::process::id()));
+        let saved = || std::fs::read_to_string(&place).unwrap_or_default();
+        let script = format!(
+            "trap 'sleep 0.3 && echo saved > {place:?}; exit' TERM; \
+             for i in 1 2 3 4 5 6 7 8; do sleep 60 & done; echo ready > {place:?}; wait"
+        );
+        let mut shell = Shell::new(&script);
+        eventually("it is ready", || saved() == "ready\n");
+        for (pid, start) in whom_to_ask(shell.id(), None, &[]) {
+            signal(pid, start, libc::SIGTERM).unwrap();
+        }
+        eventually("it ends", || shell.0.try_wait().unwrap().is_some());
+        let saved = saved();
+        std::fs::remove_file(&place).unwrap();
+        assert_eq!(saved, "saved\n");
+    }
+
+    #[test]
+    fn a_program_is_not_the_keyboard() {
+        assert!(!is_from_keyboard(std::process::id() as i32));
+        assert!(is_from_keyboard(0));
+        // Gone, as the program `kill` is when its signal arrives.
+        assert!(!is_from_keyboard(i32::MAX));
     }
 
     #[test]

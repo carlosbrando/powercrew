@@ -26,7 +26,7 @@ resto na fila, diz por que algo espera, e freia antes que o macOS precise frear.
 
 ## Instalar
 
-macOS com chip da Apple. Sem `sudo`:
+macOS 15 ou mais novo, com chip da Apple. Sem `sudo`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/carlosbrando/powercrew/main/install.sh | sh
@@ -35,12 +35,13 @@ curl -fsSL https://raw.githubusercontent.com/carlosbrando/powercrew/main/install
 Tudo fica em `~/.powercrew`. No começo ele **só observa**: não segura nada e anota o que teria segurado.
 
 ```sh
-powercrew doctor             # o que este computador aguenta, e o que falta
-powercrew selftest           # testa tudo com processos minúsculos que fingem ser grandes
-powercrew watch --summary    # o que aconteceu nas últimas 24 horas
+~/.powercrew/bin/powercrew doctor             # o que este computador aguenta, e o que falta
+~/.powercrew/bin/powercrew selftest           # testa tudo com processos minúsculos que fingem ser grandes
+~/.powercrew/bin/powercrew watch --summary    # o que aconteceu nas últimas 24 horas
 ```
 
-Se o terminal não achar o `powercrew`, abra um novo, ou use `~/.powercrew/bin/powercrew`.
+Use este caminho completo até rodar o `connect shell`, mais abaixo, e abrir uma janela nova. Daí em diante, `powercrew`
+basta.
 
 ## Ligar
 
@@ -51,11 +52,12 @@ Um passo de cada vez. Todos têm volta.
 | Trabalho pesado espera a vez | `powercrew mode queue` | `powercrew mode observe` |
 | Ele também pode pausar e encerrar o que é dele | `powercrew mode full` | `powercrew mode queue` |
 | Unity, Blender, Xcode, .NET, Cargo e Swift pedem a vez sozinhos | `powercrew connect shell` | `powercrew disconnect shell` |
-| O Claude Code manda os comandos pesados por ele | `powercrew connect claude` | `powercrew disconnect claude` |
+| Os comandos pesados do Claude Code esperam em segundo plano | `powercrew connect claude` | `powercrew disconnect claude` |
 | `claude` e `codex` não abrem com pouca memória | `powercrew connect agents` | `powercrew disconnect agents` |
 
-Ligue `connect shell` junto com `connect claude`. O gancho se cala quando uma regra de permissão sua no Claude Code fala de
-um comando pesado, para a regra continuar valendo. Aí é o terminal que cuida desse comando.
+`connect shell` vale para zsh, bash e fish, e lá o próprio `powercrew` também passa a ser encontrado. `connect claude` liga
+ele junto, porque é ali que os comandos esperam. O texto dos seus comandos não muda, então as suas regras de permissão e os
+seus apelidos continuam valendo. Depois de ligar um dos dois, feche e abra de novo os terminais e os agentes.
 
 `powercrew off` solta tudo na hora, e `powercrew uninstall` deixa o computador como era.
 
@@ -71,7 +73,7 @@ powercrew ps                                        # o que roda, o que espera e
 | Código de saída | O que quer dizer |
 |---|---|
 | o do próprio comando | rodou |
-| 75 | agora não: não rodou, ou foi encerrado para liberar memória; tente mais tarde. No `wait --for`: ainda está rodando |
+| 75 | agora não: não rodou, ou foi encerrado para liberar memória; tente mais tarde. No `wait --for`: ainda não acabou |
 | 69 | nunca vai caber neste computador |
 | 130 | alguém encerrou, com Ctrl-C ou `powercrew stop`; não repita sem perguntar |
 

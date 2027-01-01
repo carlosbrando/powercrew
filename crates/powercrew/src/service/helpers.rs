@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::future::pending;
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use powercrew_core::units::size;
-use powercrew_host::{Memory, Tree, signal_family};
+use powercrew_host::{Memory, Tree, signal_family, whom_to_ask};
 use tokio::sync::oneshot;
 
 use crate::paths::{Home, tilde};
+use crate::run::solo;
 
 /// Writes a line to the log, with the time.
 pub fn log(text: &str) {
@@ -111,8 +112,7 @@ pub fn show_notification(text: &str) {
 
 /// Whether a command took advantage of the absence of the service to run by itself. It will present itself in a moment.
 pub fn somebody_runs_alone(lock: &Path) -> bool {
-    // SAFETY: the descriptor belongs to `file`, which is alive. Closing it lets the lock go.
-    fs::File::open(lock).is_ok_and(|file| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0)
+    File::open(lock).is_ok_and(|file| solo::is_taken(&file))
 }
 
 /// Closes a warm Editor through its own tool, and only if there is nothing to save.
@@ -143,7 +143,9 @@ fn run_aside(command: &mut Command, patience: Duration) {
 pub fn end_family(members: Vec<(i32, u64)>) {
     std::thread::spawn(move || {
         let Some(&root) = members.first() else { return };
-        signal_family(root, None, &members, libc::SIGTERM);
+        for (pid, start) in whom_to_ask(root, None, &members) {
+            let _ = powercrew_host::signal(pid, start, libc::SIGTERM);
+        }
         signal_family(root, None, &members, libc::SIGCONT);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {

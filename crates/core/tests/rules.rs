@@ -668,3 +668,133 @@ fn a_large_disk_needs_no_larger_reserve() {
     let floor = |total: u64| Limits::for_machine(36 * GB, total * GB).disk_floor / GB;
     assert_eq!((floor(250), floor(300), floor(1000), floor(8000)), (20, 24, 30, 30));
 }
+
+fn needs(claims: &[&str], request: Request) -> Request {
+    Request { claims: claims.iter().map(|claim| (*claim).to_owned()).collect(), ..request }
+}
+
+fn inside(parent: JobId, request: Request) -> Request {
+    Request { parent: Some(parent), ..request }
+}
+
+fn agent() -> Request {
+    Request { agent: true, repeatable: false, ..request("agent", GB) }
+}
+
+/// Asks for a turn for each of them, one after the other, and sees them start.
+fn start_all(world: &mut World, requests: impl IntoIterator<Item = Request>) -> Vec<JobId> {
+    let mut jobs = Vec::new();
+    for request in requests {
+        let job = ask(world, request);
+        stay_at(world, 80, 1);
+        assert_eq!(state_of(world, job), State::Running);
+        jobs.push(job);
+    }
+    jobs
+}
+
+/// Whom the brake touched.
+fn slowed(actions: Vec<Action>) -> Vec<Action> {
+    actions.into_iter().filter(|action| *action != Action::OnlyTheOwnerCanHelp).collect()
+}
+
+#[test]
+fn a_warm_editor_that_a_script_left_open_makes_room_for_its_next_step() {
+    let mut world = World::new(36, 8, Mode::Queue);
+    world.tick();
+    let script = start_all(&mut world, [request("other", GB)])[0];
+    let in_project = || inside(script, Request { project: Some("/games/one".into()), ..unity(1).request });
+    let editor = start_all(&mut world, [in_project()])[0];
+    world.governor.linger(world.now, editor);
+    let test = ask(&mut world, in_project());
+    assert_eq!(slowed(stay_at(&mut world, 80, 110)).len(), 1, "it waits, and the Editor was used a moment ago");
+    assert_eq!(stay_at(&mut world, 80, 20), [Action::Close(editor)]);
+    world.governor.finish(editor);
+    stay_at(&mut world, 80, 1);
+    assert_eq!(state_of(&world, test), State::Running);
+}
+
+#[test]
+fn a_script_that_only_waits_does_not_count_as_somebody_who_runs() {
+    let mut world = World::new(36, 8, Mode::Full);
+    world.tick();
+    let bake = needs(&["gpu"], precious(Priority::Request));
+    let jobs = start_all(&mut world, [request("other", GB), bake]);
+    let child = ask(&mut world, inside(jobs[0], needs(&["gpu"], request("blender", GB))));
+    stay_at(&mut world, 80, 1);
+    assert_eq!(slowed(stay_at(&mut world, 38, 600)), [], "the script waits for the bake");
+    world.governor.finish(jobs[1]);
+    stay_at(&mut world, 80, 1);
+    assert_eq!(state_of(&world, child), State::Running);
+}
+
+#[test]
+fn the_last_one_goes_on_although_a_script_waits_for_it() {
+    let mut world = World::new(36, 8, Mode::Full);
+    world.tick();
+    let bake = needs(&["gpu"], precious(Priority::Request));
+    let jobs = start_all(&mut world, [request("other", GB), request("unity", 8 * GB), bake]);
+    ask(&mut world, inside(jobs[0], needs(&["gpu"], request("blender", GB))));
+    stay_at(&mut world, 80, 1);
+    assert_eq!(stay_at(&mut world, 39, 1), [Action::Freeze(jobs[2])]);
+    world.governor.finish(jobs[1]);
+    assert_eq!(slowed(stay_at(&mut world, 42, 12)), [Action::Thaw(jobs[2])]);
+}
+
+#[test]
+fn a_script_lends_what_it_holds_through_the_agent_it_calls() {
+    let mut world = World::new(36, 8, Mode::Full);
+    world.tick();
+    let script = start_all(&mut world, [needs(&["gpu"], request("other", 8 * GB))])[0];
+    let agent = start_all(&mut world, [inside(script, agent())])[0];
+    let render = || inside(agent, needs(&["gpu"], request("blender", 6 * GB)));
+    start_all(&mut world, [render()]);
+    assert_eq!(world.governor.committed(), 8 * GB, "the forecast of the script covers all of it");
+    let second = ask(&mut world, render());
+    stay_at(&mut world, 80, 1);
+    assert_eq!(state_of(&world, second), State::Waiting, "it is lent to one at a time");
+}
+
+#[test]
+fn an_agent_inside_a_script_is_never_slowed_down_and_its_work_is() {
+    let mut world = World::new(64, 8, Mode::Full);
+    world.tick();
+    let older = start_all(&mut world, [request("unity", GB)])[0];
+    let script = start_all(&mut world, [request("other", GB)])[0];
+    let agent = start_all(&mut world, [inside(script, agent())])[0];
+    let own = start_all(&mut world, [inside(agent, request("blender", GB))])[0];
+    let beside = start_all(&mut world, [inside(script, request("blender", GB))])[0];
+    let paused = slowed(stay_at(&mut world, 38, 300));
+    assert_eq!(paused, [Action::Freeze(beside), Action::Freeze(own)], "the oldest goes on");
+    let mut ended = Vec::new();
+    for _ in 0..60 {
+        for action in slowed(stay_at(&mut world, 20, 1)) {
+            let Action::End { job, .. } = action else { panic!("{action:?}") };
+            world.governor.finish(job);
+            ended.push(job);
+        }
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, [older, own, beside], "neither the agent nor the script around it");
+    world.governor.finish(agent);
+    assert_eq!(
+        world.governor.stop(world.now, script),
+        Some(Action::End { job: script, again: false, why: EndWhy::Asked })
+    );
+}
+
+#[test]
+fn what_is_missing_is_said_in_full() {
+    let mut world = World::new(36, 32, Mode::Queue);
+    let job = world.add(heavy(8, 10));
+    world.run(3);
+    let Some(Block::TooBig { needs, missing }) = block(&world, job) else { panic!("{:?}", block(&world, job)) };
+    assert_eq!(needs, 8 * GB);
+    assert!(missing > needs, "{missing} are missing");
+    world.owner -= missing - GB / 100;
+    world.run(15);
+    assert!(!world.is_running(job));
+    world.owner -= GB / 100;
+    world.run(15);
+    assert!(world.is_running(job));
+}

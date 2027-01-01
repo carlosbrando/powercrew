@@ -29,7 +29,7 @@ struct Tool {
     asks: &'static [&'static str],
 }
 
-/// Where a program is, and whether a login shell finds it by its name.
+/// Where a program is, and whether a new terminal finds it by its name.
 pub struct Place {
     pub path: PathBuf,
     in_shell: bool,
@@ -46,7 +46,7 @@ pub fn locate(exam: &Exam, program: &str) -> Option<Place> {
     outside::find(program, &exam.places.usual).map(|path| Place { path, in_shell: false })
 }
 
-/// Asks a tool something, with the `PATH` of a login shell: some tools are scripts that need another program.
+/// Asks a tool something, with the `PATH` of a new terminal: some tools are scripts that need another program.
 pub fn ask_tool(exam: &Exam, program: &Path, args: &[&str]) -> Answer {
     let mut command = Command::new(program);
     if let Some(path) = exam.login().and_then(|login| std::env::join_paths(&login.path).ok()) {
@@ -124,10 +124,19 @@ pub fn shell(exam: &Exam) -> Option<Check> {
         "A new shell takes too long to open or fails, so the tools could not be looked up.",
         "Um terminal novo demora demais para abrir ou dá erro, então não deu para procurar as ferramentas.",
     );
-    let fix = lang.pick(
-        "Open a new Terminal window and see what it says. The cause is in `~/.zprofile` or `~/.zshenv`.",
-        "Abra uma janela nova do Terminal e veja o que aparece. A causa está em `~/.zprofile` ou `~/.zshenv`.",
-    );
+    let files = match exam.places.shell.file_name().and_then(|name| name.to_str()) {
+        Some("zsh") => "`~/.zprofile`, `~/.zshenv`",
+        Some("fish") => "`~/.config/fish`",
+        _ => "`~/.bash_profile`, `~/.profile`",
+    };
+    let fix = match lang {
+        Lang::En => format!(
+            "Open a new Terminal window and see what it says. The cause is in what the shell reads first: {files}."
+        ),
+        Lang::Pt => format!(
+            "Abra uma janela nova do Terminal e veja o que aparece. A causa está no que ele lê primeiro: {files}."
+        ),
+    };
     Some(Check::attention(GROUP, "tools.shell", said, fix))
 }
 

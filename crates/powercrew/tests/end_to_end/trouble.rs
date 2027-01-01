@@ -165,6 +165,7 @@ fn the_time_it_was_running_is_not_time_in_line() {
     world.memory(VERY_SHORT);
     world.until("it is in line again", |world| world.jobs().iter().any(|job| job.state == Doing::Waiting));
     let since = Instant::now();
+    assert!(world.jobs()[0].waited < 3_000, "{:?}", world.jobs());
     assert_eq!(code(&job.end()), 75);
     assert!(since.elapsed() > Duration::from_secs(3), "after {:?}", since.elapsed());
 }
