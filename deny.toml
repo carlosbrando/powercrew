@@ -6,7 +6,7 @@ yanked = "deny"
 
 # Keep `allow` equal to `accepted` in about.toml. Nothing under a copyleft licence: the binary is Apache-2.0.
 [licenses]
-allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+allow = ["Apache-2.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 
 [bans]
 multiple-versions = "warn"

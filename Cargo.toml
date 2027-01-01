@@ -11,11 +11,17 @@ repository = "https://github.com/carlosbrando/powercrew"
 
 [workspace.dependencies]
 anyhow = "1.0"
+base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
+fast_qr = "0.15"
+http-body-util = { version = "0.1", features = ["channel"] }
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 powercrew-core = { path = "crates/core" }
 powercrew-host = { path = "crates/host" }
 proptest = "1.12"
+ring = "0.17"
 # With its own SQLite: the one of an older macOS lacks functions that this version calls.
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

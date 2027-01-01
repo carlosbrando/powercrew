@@ -12,14 +12,28 @@ workspace = true
 
 [features]
 # The crew is built next to the rest and is off until its parts are joined.
-crew = ["powercrew-core/crew"]
+crew = [
+    "powercrew-core/crew",
+    "dep:base64",
+    "dep:fast_qr",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:ring",
+]
 
 [dependencies]
 anyhow.workspace = true
+base64 = { workspace = true, optional = true }
 clap.workspace = true
+fast_qr = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 libc.workspace = true
 powercrew-core.workspace = true
 powercrew-host.workspace = true
+ring = { workspace = true, optional = true }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
