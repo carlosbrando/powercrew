@@ -1,0 +1,19 @@
+[package]
+name = "powercrew-core"
+description = "The rules of Powercrew: what may start, what waits, what is slowed down. No clock, no disk, no system calls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+toml.workspace = true

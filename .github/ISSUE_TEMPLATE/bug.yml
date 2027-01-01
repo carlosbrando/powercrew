@@ -1,0 +1,35 @@
+name: Something does not work / Algo não funciona
+description: Tell us what happened. / Conte o que aconteceu.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This page is public. Take out private names, full paths, prompts and tokens before you send.
+
+        Esta página é pública. Tire nomes particulares, caminhos completos, conversas e senhas antes de enviar.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect? / O que aconteceu e o que você esperava?
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: What `powercrew doctor` says / O que o `powercrew doctor` diz
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer, memory and system / Computador, memória e sistema
+      placeholder: MacBook Pro, 36 GB, macOS 26.2
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else, such as `powercrew ps` at that moment / Algo mais, como o `powercrew ps` na hora
+      render: text

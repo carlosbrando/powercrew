@@ -1,0 +1,15 @@
+name: An idea / Uma ideia
+description: Something Powercrew should do. / Algo que o Powercrew deveria fazer.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What gets in your way today? / O que atrapalha você hoje?
+      description: This page is public. / Esta página é pública.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help? / O que ajudaria?
